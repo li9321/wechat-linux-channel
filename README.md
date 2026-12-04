@@ -1,0 +1,281 @@
+# wechat-linux-hand
+
+Linux 微信 4.x 的消息通道参考实现：**读只读解密库，发送走微信自己的界面**，支持文本、文件、图片和原生语音发送。
+
+运行环境：WSL2 / Ubuntu、Xvfb、AT-SPI2、Linux 微信 4.x。  
+实测环境：微信 `4.1.13.29`、Xvfb `:99`、xdotool、PulseAudio。
+
+## 功能
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| 文本收发 | ✅ | 读解密库；AT-SPI 切会话，输入后回车 |
+| 文件收发 | ✅ | 入站接收卡片；出站 `text/uri-list` 剪贴板 |
+| 图片收发 | ✅ | 入站 V2 `.dat` 解密；出站原生图片气泡 |
+| 语音收发 | ✅ | 入站提取 SILK 到 `_shots/inbox`；出站注入 monitor 后 `paplay`。ASR 不在本仓库内 |
+| 发送回执 | ✅ | 按消息类型查库确认 |
+| 发送幂等 | ✅ | `client_msg_id`，状态落盘 |
+| 自检 | ✅ | `/selftest`，含音频试播和可选深度录音 |
+| 异步发送 | ✅ | 文件/图片可选 `async=1` + `/job` |
+| 多会话调度 | ❌ | 当前为单会话通道 |
+| 跨平台 | ❌ | 仅 Linux 微信 4.x |
+
+## 架构
+
+```text
+上层应用
+   │ HTTP  127.0.0.1:8899
+   ▼
+channels/linux_bridge.py
+   ├── Xvfb + 微信窗口 + xdotool / AT-SPI
+   ├── 只读解密 message_*.db / media_*.db
+   ├── 图片 V2 解密
+   └── PulseAudio 语音发送
+```
+
+## 目录
+
+```text
+channels/
+  linux_bridge.py   WSL 侧 HTTP bridge
+  linux_side.py     Python 客户端 LinuxChannel
+  linux_db.py       只读解密库、图片、语音媒体
+  contract.py       Part / SendRequest / SendResult / Event
+
+tools/
+  hand_selftest.py  通道自检
+  recover_keys.py   请求 bridge 恢复 DB/媒体/图片 key
+
+examples/client.py  最小客户端
+docs/配置说明.md     环境变量说明
+wechat_up_atspi.sh  启动带 AT-SPI 的微信
+```
+
+## 依赖
+
+```bash
+sudo apt install xvfb openbox at-spi2-core xdotool xclip scrot \
+  tesseract-ocr tesseract-ocr-chi-sim pulseaudio-utils \
+  python3-gi gir1.2-atspi-2.0
+```
+
+还需要：
+
+- Linux 微信 4.x；
+- `wcdb-key-tool`：提取数据库 key；
+- 上层如需要语音转文字，可自行接入 ASR；本仓库只负责提取 SILK。
+
+Python：
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 配置
+
+必填：
+
+```bash
+export XK_WECHAT_DB=/root/Documents/xwechat_files/<account>/db_storage
+export XK_WCDB_KEYS=/root/wcdb-key-tool/all_keys.json
+export XK_DEFAULT_CHAT=<默认会话名>
+```
+
+常用：
+
+```bash
+export WECHAT_DISPLAY=:99
+export XK_BRIDGE_HOST=127.0.0.1
+export XK_VOICE_SINK=RDPSink
+export XK_WCDB_TOOL=/root/wcdb-key-tool/wcdb_key_tool.py
+export XK_IMAGE_KEY_CACHE=/tmp/wechat_image_key.json
+export XK_DB_PLAIN=/tmp/wxdb_plain
+
+```
+
+`bridge` 默认只监听 `127.0.0.1:8899`。设置 `XK_BRIDGE_TOKEN` 可启用写接口 token；不设置时 bridge 会在 `_shots/bridge_token` 生成一个，客户端从同一文件读取。
+
+完整说明见 [docs/配置说明.md](docs/配置说明.md)。
+
+## 启动
+
+### 1. 启动显示和微信
+
+```bash
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+DISPLAY=:99 openbox &
+
+XK_WECHAT_BIN=/opt/wechat/wechat \
+XK_WX_RUNTIME=/tmp/wechat-linux-hand-runtime \
+  ./wechat_up_atspi.sh
+```
+
+脚本会启动私有 D-Bus / AT-SPI 总线，并把地址写入：
+
+```text
+/tmp/wx_dbus_addr
+/tmp/wx_atspi_addr
+```
+
+### 2. 启动 bridge
+
+```bash
+DISPLAY=:99 \
+AT_SPI_BUS_ADDRESS="$(cat /tmp/wx_atspi_addr)" \
+python3 channels/linux_bridge.py
+```
+
+### 3. 自检
+
+```bash
+python -X utf8 tools/hand_selftest.py
+python -X utf8 tools/hand_selftest.py --deep  # 点一次录音并取消
+```
+
+返回：
+
+```json
+{
+  "ok": true,
+  "checks": {
+    "window_geometry": true,
+    "atspi": true,
+    "pulse": true,
+    "voice_source": true,
+    "audio_probe": true,
+    "media_keys": true
+  }
+}
+```
+
+## Python 客户端
+
+```python
+from channels.linux_side import LinuxChannel
+
+ch = LinuxChannel()                       # 默认 http://127.0.0.1:8899
+print(ch.health())
+print(ch.send("文件传输助手", "hello"))
+print(ch.send_file("文件传输助手", "/path/to/file.txt"))
+print(ch.send_image("文件传输助手", "/path/to/image.png"))
+print(ch.send_voice("文件传输助手", "/path/to/voice.wav"))
+```
+
+完整示例见 [examples/client.py](examples/client.py)。
+
+## HTTP API
+
+默认地址：
+
+```text
+http://127.0.0.1:8899
+```
+
+写接口需要 token：
+
+```http
+X-Bridge-Token: <token>
+```
+
+或：
+
+```text
+?token=<token>
+```
+
+| 接口 | 说明 |
+|---|---|
+| `GET /health` | bridge / 窗口 / DB / key 健康 |
+| `GET /selftest?deep=0\|1` | 只读自检；`deep=1` 验证录音入口 |
+| `GET /messages?chat=<name>&limit=30&since_id=0` | 读消息 |
+| `GET /send?to=<chat>&text=<text>` | 发文本 |
+| `GET /send_file?to=<chat>&path=<path>&client_msg_id=<id>` | 发文件 |
+| `GET /send_image?to=<chat>&path=<path>&client_msg_id=<id>` | 发图片 |
+| `GET /send_voice?to=<chat>&path=<path>&client_msg_id=<id>` | 发语音 |
+| `GET /job?id=<job_id>` | 查异步任务 |
+| `GET /recover_keys` | 尝试恢复 DB/媒体/图片 key |
+
+`/send_file`、`/send_image` 支持 `async=1`，返回：
+
+```json
+{"ok": true, "status": "accepted", "job_id": "..."}
+```
+
+## 返回状态
+
+```json
+{
+  "ok": true,
+  "status": "sent",
+  "may_have_sent": true,
+  "why": "db_confirmed",
+  "input_clear": true
+}
+```
+
+| status | 含义 |
+|---|---|
+| `sent` | 数据库已确认 |
+| `unconfirmed` | 已注入回车，但数据库未确认 |
+| `maybe_sent` | 可能已发送 |
+| `not_sent` | 确定未发送 |
+
+调用方规则：
+
+```text
+unconfirmed / maybe_sent 不重投
+not_sent 可重试
+```
+
+## 媒体处理
+
+### 图片接收
+
+- 从消息 XML 读取 `hdlength` / `md5` / 月份；
+- 在 `msg/attach/<chat>/<YYYY-MM>/Img/*.dat` 中匹配；
+- V2：`md5(seed + wxid)[:16]` 派生 key，AES + XOR 解密；
+- 解密文件写入 `_shots/inbox`，通过 `file_id` 读取。
+
+### 图片发送
+
+```text
+xclip image/png → 输入框 Ctrl+V → Return
+```
+
+### 文件发送
+
+```text
+xclip text/uri-list → 附件卡片 → 点击发送
+```
+
+### 语音接收
+
+```text
+message/media_*.db VoiceInfo.voice_data → SILK 文件 → 上层自行转写
+```
+
+### 语音发送
+
+```text
+点击录音 → 新 source-output 移到 <sink>.monitor → paplay → Return
+```
+
+超过 60 秒时按 50 秒分片，单次最多 300 秒。
+
+## 已知限制
+
+- 单会话通道；多会话/群聊调度未接；
+- 依赖窗口几何、AT-SPI 和输入焦点；
+- 微信升级或重新登录可能导致 DB key、图片 key、语音路径失效；
+- 剪贴板恢复是 best-effort；
+- 当前没有连续 24 小时运行证据；
+- 部分异常路径还没有自动化回归测试。
+
+## 安全
+
+- 不要把 bridge 暴露到公网；
+- 使用 token 并保持 `127.0.0.1`；
+- 不要在主力账号上高频、批量发送；
+- 不要提交 `_shots/`、DB key、图片 seed 或聊天记录；
+- 客户端自动化可能违反平台条款，存在封号风险。

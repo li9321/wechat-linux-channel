@@ -22,12 +22,18 @@ class _FakeHandler(BaseHTTPRequestHandler):
     calls: list[tuple[str, dict]] = []
     media_status = "not_sent"
     media_ok = False
+    health_code = 200
+    health_delay = 0.0
 
     def do_GET(self):
         u = urlparse(self.path)
         query = parse_qs(u.query)
         type(self).calls.append((u.path, query))
-        if u.path == "/send":
+        if u.path == "/health":
+            if type(self).health_delay:
+                time.sleep(type(self).health_delay)
+            body = {"ok": type(self).health_code == 200, "display": ":99"}
+        elif u.path == "/send":
             body = {"ok": True, "status": "sent", "may_have_sent": True,
                     "why": "db_confirmed", "base_id": 10}
         elif u.path in ("/send_file", "/send_image", "/send_voice"):
@@ -37,11 +43,15 @@ class _FakeHandler(BaseHTTPRequestHandler):
         else:
             body = {"ok": False, "err": "not_found"}
         raw = json.dumps(body).encode("utf-8")
-        self.send_response(200)
+        self.send_response(getattr(type(self), "health_code", 200)
+                           if u.path == "/health" else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (ConnectionAbortedError, BrokenPipeError):
+            pass
 
     def log_message(self, *args):
         return
@@ -65,6 +75,8 @@ class LinuxSideTests(unittest.TestCase):
         _FakeHandler.calls = []
         _FakeHandler.media_status = "not_sent"
         _FakeHandler.media_ok = False
+        _FakeHandler.health_code = 200
+        _FakeHandler.health_delay = 0.0
 
     def test_text_send_passes_client_msg_id(self):
         ch = LinuxChannel(base=self.base)
@@ -155,6 +167,28 @@ class LinuxSideTests(unittest.TestCase):
         self.assertTrue(ch._verify_match(rows, 10, 190.0, "", kind="image"))
         self.assertFalse(ch._verify_match(rows, 10, 190.0, "", kind="file"))
         self.assertFalse(ch._verify_match(rows, 12, 190.0, "", kind="image"))
+
+
+    def test_bridge_health_200(self):
+        ch = LinuxChannel(base=self.base)
+        h = ch.bridge_health()
+        self.assertTrue(h.get("ok"))
+        self.assertEqual(h.get("display"), ":99")
+
+    def test_bridge_health_401_is_http_error(self):
+        _FakeHandler.health_code = 401
+        ch = LinuxChannel(base=self.base)
+        h = ch.bridge_health()
+        self.assertFalse(h.get("ok"))
+        self.assertEqual(h.get("kind"), "http")
+        self.assertIn("401", h.get("err", ""))
+
+    def test_bridge_health_timeout(self):
+        _FakeHandler.health_delay = 1.2
+        ch = LinuxChannel(base=self.base, timeout=0.2)
+        h = ch.bridge_health()
+        self.assertFalse(h.get("ok"))
+        self.assertEqual(h.get("kind"), "timeout")
 
 
     def test_verify_match_requires_post_send_id_and_time(self):

@@ -74,6 +74,24 @@ class BridgeIdempotencyTests(unittest.TestCase):
         self.assertEqual(len(calls), 2, calls)
 
 
+    def test_chat_alias_resolves_to_same_key(self):
+        calls = []
+
+        class FakeDB:
+            def resolve(self, name):
+                return {"文件传输助手": "filehelper", "filehelper": "filehelper"}.get(name)
+
+        def fake(to, text, cid=""):
+            calls.append((to, cid))
+            return {"ok": True, "status": "sent", "may_have_sent": True,
+                    "why": "db_confirmed", "base_id": 7}
+
+        with patch.object(bridge, "linux_db", FakeDB()),                 patch.object(bridge, "_send_impl", side_effect=fake),                 patch.object(bridge, "_clip_guard", return_value=nullcontext()),                 patch.object(bridge, "_persist_sent_ids"):
+            bridge.send("文件传输助手", "same", "alias-cid")
+            bridge.send("filehelper", "same", "alias-cid")
+        self.assertEqual(len(calls), 1, calls)
+
+
     def test_not_sent_is_not_cached(self):
         calls = []
 

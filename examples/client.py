@@ -13,5 +13,6 @@ from channels.linux_side import LinuxChannel  # noqa: E402
 if __name__ == "__main__":
     c = LinuxChannel()
     print(c.health())
+    print(c.bridge_health())
     print(c.send(SendRequest.text("文件传输助手", "hello from wechat-linux-channel")))
     print(c.selftest())

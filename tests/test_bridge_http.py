@@ -54,6 +54,15 @@ class BridgeHttpTests(unittest.TestCase):
         code, _ = self._get("/status", "test-token")
         self.assertEqual(code, 404)
 
+    def test_health_requires_token(self):
+        code, _ = self._get("/health")
+        self.assertEqual(code, 401)
+        with patch.object(bridge, "health", return_value={"ok": True}):
+            code, body = self._get("/health", "test-token")
+        self.assertEqual(code, 200)
+        self.assertTrue(body.get("ok"))
+
+
     def test_messages_require_token(self):
         code, _ = self._get("/messages?chat=other")
         self.assertEqual(code, 401)

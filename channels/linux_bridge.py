@@ -80,10 +80,17 @@ VOICE_STATE_FILE = os.path.join(
     "_shots", "voice_sent.json")
 
 
+_IDEM_SEP = chr(31)
+
+
 def _load_voice_sent() -> dict[str, dict]:
     try:
         raw = json.load(open(VOICE_STATE_FILE, encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        # 旧版 key 只有 client_msg_id、没有 chat；无法判断会话，丢弃。
+        return {k: v for k, v in raw.items()
+                if isinstance(v, dict) and _IDEM_SEP in str(k)}
     except (OSError, ValueError):
         return {}
 
@@ -125,7 +132,18 @@ def _serialized_send(fn):
 def _load_sent_ids() -> dict:
     try:
         raw = json.load(open(SENT_IDS_FILE, encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for kind, rows in raw.items():
+            if not isinstance(rows, dict):
+                continue
+            # 旧版 key 只有 client_msg_id、没有 chat；无法判断会话，丢弃。
+            clean = {k: v for k, v in rows.items()
+                     if isinstance(v, dict) and _IDEM_SEP in str(k)}
+            if clean:
+                out[kind] = clean
+        return out
     except (OSError, ValueError):
         return {}
 
@@ -142,9 +160,22 @@ def _persist_sent_ids() -> None:
         pass
 
 
-def _idem_key(chat: str, cid: str) -> str:
-    return "%s\x1f%s" % (chat, cid) if cid else ""
+def _canonical_chat(chat: str) -> str:
+    """把别名/显示名解析成账号标识；DB 不可用或解析不到才退回原值。"""
+    raw = str(chat or "")
+    if not raw or linux_db is None:
+        return raw
+    try:
+        return str(linux_db.resolve(raw) or raw)
+    except Exception:  # noqa: BLE001
+        # silent-ok: DB 不可用时退回原值，至少同字面 chat 仍可幂等
+        return raw
 
+
+def _idem_key(chat: str, cid: str) -> str:
+    if not cid:
+        return ""
+    return "%s%s%s" % (_canonical_chat(chat), _IDEM_SEP, cid)
 
 def _sent_dup(kind: str, cid: str):
     if not cid:
@@ -1503,7 +1534,7 @@ class H(BaseHTTPRequestHandler):
         b=json.dumps(obj,ensure_ascii=False).encode(); self.send_response(code); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         u=urlparse(self.path); q=parse_qs(u.query)
-        if u.path != "/health" and not self._authorized():
+        if not self._authorized():
             self._j({"ok": False, "err": "unauthorized"}, 401)
             return
         try:

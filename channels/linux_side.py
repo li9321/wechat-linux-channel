@@ -29,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from channels.contract import (E_LIMIT, E_MAYBE_SENT, E_NOT_SENT,
@@ -526,7 +527,11 @@ class LinuxChannel:
             return {"ok": False, "err": "%s: %s" % (type(e).__name__, e)}
 
     def health(self) -> dict:
-        """无副作用、非阻塞。`alive != ready`：有 fail 就算 degraded。"""
+        """本对象最近一次发送状态，不是 bridge 健康。
+
+        无副作用、非阻塞；`alive != ready`：上一次发送有 fail 就是 degraded。
+        要判断 bridge/WSL 是否活着，用 `bridge_health()`。
+        """
         _res = self.last_result
         _bad = bool(_res is not None and not _res.ok)
         if _res is None and self.last_status in ("not_sent", "maybe_sent"):
@@ -536,6 +541,32 @@ class LinuxChannel:
                 "last_status": self.last_status,
                 "last_code": str(getattr(_res, "code", "") or ""),
                 "timeouts": int(self._timeouts or 0)}
+
+
+    def bridge_health(self) -> dict:
+        """读取 bridge 的 `/health`；失败不抛异常，返回 ok=False + kind。
+
+        kind: timeout | connect | http | bad_json。请求带当前 token（_call 负责）。
+        """
+        timeout = min(max(float(self.timeout), 1.0), 5.0)
+        try:
+            data = self._call("/health", timeout)
+        except TimeoutError as e:
+            return {"ok": False, "err": str(e), "kind": "timeout"}
+        except HTTPError as e:
+            return {"ok": False, "err": "HTTP %s: %s" % (e.code, e.reason),
+                    "kind": "http"}
+        except (URLError, ConnectionError, OSError) as e:
+            return {"ok": False, "err": str(e), "kind": "connect"}
+        except ValueError as e:
+            return {"ok": False, "err": str(e), "kind": "bad_json"}
+        except Exception as e:      # noqa: BLE001
+            return {"ok": False, "err": "%s: %s" % (type(e).__name__, e),
+                    "kind": "connect"}
+        if not isinstance(data, dict):
+            return {"ok": False, "err": "invalid health response",
+                    "kind": "bad_json"}
+        return data
 
     # ---------------------------------------------------------------- 节奏
     def human_delay(self, out: str, incoming_chars: int = 0) -> float:

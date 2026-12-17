@@ -1,10 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Standalone message types for this Linux WeChat hand reference.
+"""Message types shared by the bridge and client.
 
-This is a small local data model, not the original project's internal
-protocol.  It only describes what the bridge and client exchange:
-text/file/image/voice parts and a three-state send result.
+The data model describes what the bridge and client exchange: inbound
+events, outbound text/file/image/voice parts, and send results.
 """
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""微信手的只读自检：窗口/AT-SPI/音频/录音坐标/是否在录音。"""
+"""bridge 的只读自检：窗口/AT-SPI/音频/录音坐标/是否在录音。"""
 from __future__ import annotations
 
 import argparse

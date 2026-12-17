@@ -1,6 +1,6 @@
-# wechat-linux-hand
+# wechat-linux-channel
 
-Linux 微信 4.x 的消息通道参考实现：**读只读解密库，发送走微信自己的界面**，支持文本、文件、图片和原生语音发送。
+Linux 微信 4.x 的消息通道：**读只读解密库，发送走微信自己的界面**，支持文本、文件、图片、原生语音发送与入站表情包解析。
 
 运行环境：WSL2 / Ubuntu、Xvfb、AT-SPI2、Linux 微信 4.x。  
 实测环境：微信 `4.1.13.29`、Xvfb `:99`、xdotool、PulseAudio。
@@ -13,6 +13,8 @@ Linux 微信 4.x 的消息通道参考实现：**读只读解密库，发送走�
 | 文件收发 | ✅ | 入站接收卡片；出站 `text/uri-list` 剪贴板 |
 | 图片收发 | ✅ | 入站 V2 `.dat` 解密；出站原生图片气泡 |
 | 语音收发 | ✅ | 入站提取 SILK 到 `_shots/inbox`；出站注入 monitor 后 `paplay`。ASR 不在本仓库内 |
+| 表情包接收 | ✅ | `local_type=47` 的 `<emoji>` XML；解密 emoticon 缓存并落盘，返回文件、md5、微信标题与静/动标识 |
+| 表情包发送 | ❌ | 未实现 |
 | 发送回执 | ✅ | 按消息类型查库确认 |
 | 发送幂等 | ✅ | `client_msg_id`，状态落盘 |
 | 自检 | ✅ | `/selftest`，含音频试播和可选深度录音 |
@@ -23,7 +25,7 @@ Linux 微信 4.x 的消息通道参考实现：**读只读解密库，发送走�
 ## 架构
 
 ```text
-上层应用
+调用方
    │ HTTP  127.0.0.1:8899
    ▼
 channels/linux_bridge.py
@@ -33,17 +35,19 @@ channels/linux_bridge.py
    └── PulseAudio 语音发送
 ```
 
+本仓库包含 bridge、只读解密库和 Python 客户端三部分，通过本机 HTTP 交互。
+
 ## 目录
 
 ```text
 channels/
   linux_bridge.py   WSL 侧 HTTP bridge
   linux_side.py     Python 客户端 LinuxChannel
-  linux_db.py       只读解密库、图片、语音媒体
+  linux_db.py       只读解密库、图片、语音、表情媒体
   contract.py       Part / SendRequest / SendResult / Event
 
 tools/
-  hand_selftest.py  通道自检
+  selftest.py  通道自检
   recover_keys.py   请求 bridge 恢复 DB/媒体/图片 key
 
 examples/client.py  最小客户端
@@ -63,7 +67,7 @@ sudo apt install xvfb openbox at-spi2-core xdotool xclip scrot \
 
 - Linux 微信 4.x；
 - `wcdb-key-tool`：提取数据库 key；
-- 上层如需要语音转文字，可自行接入 ASR；本仓库只负责提取 SILK。
+- 本仓库只提取 SILK，不包含语音转文字（ASR）。
 
 Python：
 
@@ -77,24 +81,24 @@ pip install -r requirements.txt
 必填：
 
 ```bash
-export XK_WECHAT_DB=/root/Documents/xwechat_files/<account>/db_storage
-export XK_WCDB_KEYS=/root/wcdb-key-tool/all_keys.json
-export XK_DEFAULT_CHAT=<默认会话名>
+export WLC_WECHAT_DB=/root/Documents/xwechat_files/<account>/db_storage
+export WLC_WCDB_KEYS=/root/wcdb-key-tool/all_keys.json
+export WLC_DEFAULT_CHAT=<默认会话名>
 ```
 
 常用：
 
 ```bash
 export WECHAT_DISPLAY=:99
-export XK_BRIDGE_HOST=127.0.0.1
-export XK_VOICE_SINK=RDPSink
-export XK_WCDB_TOOL=/root/wcdb-key-tool/wcdb_key_tool.py
-export XK_IMAGE_KEY_CACHE=/tmp/wechat_image_key.json
-export XK_DB_PLAIN=/tmp/wxdb_plain
+export WLC_BRIDGE_HOST=127.0.0.1
+export WLC_VOICE_SINK=RDPSink
+export WLC_WCDB_TOOL=/root/wcdb-key-tool/wcdb_key_tool.py
+export WLC_IMAGE_KEY_CACHE=/tmp/wechat_image_key.json
+export WLC_DB_PLAIN=/tmp/wxdb_plain
 
 ```
 
-`bridge` 默认只监听 `127.0.0.1:8899`。设置 `XK_BRIDGE_TOKEN` 可启用写接口 token；不设置时 bridge 会在 `_shots/bridge_token` 生成一个，客户端从同一文件读取。
+`bridge` 默认只监听 `127.0.0.1:8899`。设置 `WLC_BRIDGE_TOKEN` 可启用写接口 token；不设置时 bridge 会在 `_shots/bridge_token` 生成一个，客户端从同一文件读取。
 
 完整说明见 [docs/配置说明.md](docs/配置说明.md)。
 
@@ -106,8 +110,8 @@ export XK_DB_PLAIN=/tmp/wxdb_plain
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
 DISPLAY=:99 openbox &
 
-XK_WECHAT_BIN=/opt/wechat/wechat \
-XK_WX_RUNTIME=/tmp/wechat-linux-hand-runtime \
+WLC_WECHAT_BIN=/opt/wechat/wechat \
+WLC_WX_RUNTIME=/tmp/wechat-linux-channel-runtime \
   ./wechat_up_atspi.sh
 ```
 
@@ -129,8 +133,8 @@ python3 channels/linux_bridge.py
 ### 3. 自检
 
 ```bash
-python -X utf8 tools/hand_selftest.py
-python -X utf8 tools/hand_selftest.py --deep  # 点一次录音并取消
+python -X utf8 tools/selftest.py
+python -X utf8 tools/selftest.py --deep  # 点一次录音并取消
 ```
 
 返回：
@@ -152,15 +156,18 @@ python -X utf8 tools/hand_selftest.py --deep  # 点一次录音并取消
 ## Python 客户端
 
 ```python
+from channels.contract import SendRequest
 from channels.linux_side import LinuxChannel
 
 ch = LinuxChannel()                       # 默认 http://127.0.0.1:8899
 print(ch.health())
-print(ch.send("文件传输助手", "hello"))
+print(ch.send(SendRequest.text("文件传输助手", "hello")))
 print(ch.send_file("文件传输助手", "/path/to/file.txt"))
 print(ch.send_image("文件传输助手", "/path/to/image.png"))
 print(ch.send_voice("文件传输助手", "/path/to/voice.wav"))
 ```
+
+`send()` 返回 `SendResult`，不是 `bool`；状态与错误码见下面「返回状态」。
 
 完整示例见 [examples/client.py](examples/client.py)。
 
@@ -237,6 +244,15 @@ not_sent 可重试
 - V2：`md5(seed + wxid)[:16]` 派生 key，AES + XOR 解密；
 - 解密文件写入 `_shots/inbox`，通过 `file_id` 读取。
 
+### 表情包接收
+
+- 消息 `local_type=47`，正文是 zstd 压缩的 `<emoji>` XML（`md5` / `desc` / `attachedtext`）；
+- 图片本体在 `business/emoticon/Persist/<md5 前两位>/<md5>` 等缓存位置；
+- AES-128-CBC，key = iv = `md5(seed + wxid + "EMOTICON")[:16]`，PKCS7 填充；
+- 解出 `.jpg` / `.png` / `.gif` / `.webp` / `.wxgf`，写入 `_shots/inbox`；
+- 消息行额外带 `kind=sticker`、`sticker_md5`、`sticker_label`、`sticker_animated`、`file_id` / `file_path`，失败时带 `sticker_error`；
+- 本仓库只解析并落文件，不包含动图抽帧与语义描述。
+
 ### 图片发送
 
 ```text
@@ -252,7 +268,7 @@ xclip text/uri-list → 附件卡片 → 点击发送
 ### 语音接收
 
 ```text
-message/media_*.db VoiceInfo.voice_data → SILK 文件 → 上层自行转写
+message/media_*.db VoiceInfo.voice_data → SILK 文件（语音转文字不在本仓库内）
 ```
 
 ### 语音发送
@@ -268,6 +284,7 @@ message/media_*.db VoiceInfo.voice_data → SILK 文件 → 上层自行转写
 - 单会话通道；多会话/群聊调度未接；
 - 依赖窗口几何、AT-SPI 和输入焦点；
 - 微信升级或重新登录可能导致 DB key、图片 key、语音路径失效；
+- 表情包缓存路径和密钥派生依赖微信版本；本仓库不做抽帧与语义描述；
 - 剪贴板恢复是 best-effort；
 - 当前没有连续 24 小时运行证据；
 - 部分异常路径还没有自动化回归测试。

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Linux 微信解密库读取（WSL 侧，4.1.13.29 已验证）。"""
 from __future__ import annotations
-import glob, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, time
+import base64, glob, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 #: 独立部署时用环境变量指定；默认值只是常见示例。
-KEYS = os.environ.get("XK_WCDB_KEYS", "/root/wcdb-key-tool/all_keys.json")
-DBROOT = os.environ.get("XK_WECHAT_DB",
+KEYS = os.environ.get("WLC_WCDB_KEYS", "/root/wcdb-key-tool/all_keys.json")
+DBROOT = os.environ.get("WLC_WECHAT_DB",
                         "/root/Documents/xwechat_files/YOUR_ACCOUNT/db_storage")
-OUT = os.environ.get("XK_DB_PLAIN", "/tmp/wxdb_plain")
+OUT = os.environ.get("WLC_DB_PLAIN", "/tmp/wxdb_plain")
 PAGE, SALT, RES, IV, HDR = 4096, 16, 80, 16, b"SQLite format 3\x00"
 #: 收到的文件统一落到共享 _shots/inbox；manifest 只给 file_id/名称/路径。
 SHOTS = Path(__file__).resolve().parents[1] / "_shots"
@@ -17,7 +17,7 @@ INBOX = SHOTS / "inbox"
 INBOX_MANIFEST = SHOTS / "file_inbox.json"
 MAX_INBOX = 20 * 1024 * 1024
 #: 微信图片 key：seed 在 kvcomm 文件名里；key = md5(seed+wxid)[:16]，xor=seed&0xff。
-IMAGE_KEY_CACHE = os.environ.get("XK_IMAGE_KEY_CACHE", "/tmp/wechat_image_key.json")
+IMAGE_KEY_CACHE = os.environ.get("WLC_IMAGE_KEY_CACHE", "/tmp/wechat_image_key.json")
 _V2_MAGIC = bytes.fromhex("070856320807")
 _JPEG = bytes.fromhex("ffd8ff")
 _PNG = bytes.fromhex("89504e47")
@@ -58,8 +58,8 @@ def _decrypt(rel):
 def refresh() -> None:
     """丢掉解密缓存，强制下一次 messages() 重新读源库。
 
-    2026-12-03：DB 回执在 send() 里偶发查不到，但同一进程稍后的 /messages
-    又能看到；怀疑 WAL/解密缓存时序。调用方在“发送后确认”前显式刷新。
+    WAL 或解密缓存的时序可能让刚写入的消息暂时查不到、稍后才能读到；
+    调用方可在“发送后确认”前显式刷新。
     """
     try:
         _decrypt._mtime = {}
@@ -146,7 +146,7 @@ def _wxid() -> str:
 
 
 def last_image_id(name: str) -> int:
-    """该会话最新一条**她自己发的**图片 local_id；没有返回 0。"""
+    """该会话最新一条**本端发出的**图片 local_id；没有返回 0。"""
     username = resolve(name) or name
     table = "Msg_" + hashlib.md5(username.encode()).hexdigest()
     try:
@@ -159,7 +159,7 @@ def last_image_id(name: str) -> int:
 
 
 def last_file_id(name: str) -> int:
-    """该会话最新一条**她自己发的**文件卡片 local_id；没有返回 0。"""
+    """该会话最新一条**本端发出的**文件卡片 local_id；没有返回 0。"""
     username = resolve(name) or name
     table = "Msg_" + hashlib.md5(username.encode()).hexdigest()
     try:
@@ -172,7 +172,7 @@ def last_file_id(name: str) -> int:
 
 
 def last_voice_id(name: str) -> int:
-    """该会话最新一条**她自己发的**语音 local_id；没有返回 0。"""
+    """该会话最新一条**本端发出的**语音 local_id；没有返回 0。"""
     username = resolve(name) or name
     table = "Msg_" + hashlib.md5(username.encode()).hexdigest()
     try:
@@ -191,7 +191,7 @@ def recover_keys() -> dict:
         return before
     recover_error = ""
     if not before.get("db") or before.get("media") is False:
-        tool = os.environ.get("XK_WCDB_TOOL",
+        tool = os.environ.get("WLC_WCDB_TOOL",
                               "/root/wcdb-key-tool/wcdb_key_tool.py")
         if os.path.isfile(tool):
             try:
@@ -221,7 +221,7 @@ def recover_keys() -> dict:
 
 
 def key_health() -> dict:
-    """DB/图片/语音媒体 key 的只读健康；给 /health 和手自检用。"""
+    """DB/图片/语音媒体 key 的只读健康；给 /health 和自检用。"""
     out = {"db": False, "image": False, "media": None, "why": ""}
     try:
         _q("contact/contact.db", "select count(*) n from contact")
@@ -292,7 +292,7 @@ def _image_key() -> tuple[bytes, int] | None:
                 sample = f
                 break
         except OSError:
-            # silent-ok: 单个 .dat 读不了就换下一个候选，找不到由上层降级无图
+            # silent-ok: 单个 .dat 读不了就换下一个候选，找不到时按无图处理
             continue
     if not sample:
         return None
@@ -402,6 +402,183 @@ def _decrypt_image(dat_path: str, key: bytes, xor: int) -> bytes | None:
     return None
 
 
+def _sticker_seed():
+    """图片 key 缓存里的账号 seed；没有就触发一次推导，最后退回 kvcomm 文件名。"""
+    try:
+        raw = json.load(open(IMAGE_KEY_CACHE, encoding="utf-8"))
+        if raw.get("seed"):
+            return int(raw["seed"])
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        _image_key()
+        raw = json.load(open(IMAGE_KEY_CACHE, encoding="utf-8"))
+        if raw.get("seed"):
+            return int(raw["seed"])
+    except Exception:  # noqa: BLE001
+        pass
+    for kv in glob.glob("/root/.xwechat/net/kvcomm/key_*"):
+        m = re.search(r"key_(\d+)_", os.path.basename(kv))
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _emoticon_key():
+    seed = _sticker_seed()
+    if seed is None:
+        return None
+    wxid = _wxid()
+    if not wxid:
+        return None
+    return hashlib.md5((str(seed) + wxid + "EMOTICON").encode("utf-8")).digest()[:16]
+
+
+def _sticker_xml(content) -> str:
+    raw = content
+    if isinstance(raw, (bytes, bytearray)):
+        b = bytes(raw)
+        if b[:4] == bytes.fromhex("28b52ffd"):
+            try:
+                from compression import zstd
+                b = zstd.decompress(b)
+            except Exception:  # noqa: BLE001
+                return ""
+        raw = b.decode("utf-8", errors="replace")
+    return raw if isinstance(raw, str) and "<emoji" in raw else ""
+
+
+def _sticker_file(md5: str, at: float = 0.0) -> str:
+    md5 = str(md5 or "").lower()
+    if not md5:
+        return ""
+    root = Path(DBROOT).parent
+    base = root / "cache"
+    biz = root / "business" / "emoticon"
+    patterns = [
+        str(biz / "Persist" / md5[:2] / md5),
+        str(biz / "Persist" / "*" / md5),
+        str(biz / "PersistStore" / md5[:2] / md5),
+        str(biz / "PersistStore" / "*" / md5),
+        str(base / "*" / "Emoticon" / md5[:2] / md5),
+        str(base / "*" / "Emoticon" / "*" / md5),
+        str(base / "*" / "Emoticon" / md5),
+        str(biz / "Thumb" / md5[:2] / (md5 + ".thumb")),
+        str(biz / "Thumb" / "*" / (md5 + ".thumb")),
+    ]
+    found = []
+    for pat in patterns:
+        found.extend(glob.glob(pat))
+    if not found:
+        month = time.strftime("%Y-%m", time.localtime(float(at or time.time())))
+        for pat in (str(base / month / "Emoticon" / md5[:2] / md5),
+                    str(base / month / "Emoticon" / "*" / md5)):
+            found.extend(glob.glob(pat))
+    return found[0] if found else ""
+
+
+def _decrypt_sticker(path: str) -> bytes | None:
+    key = _emoticon_key()
+    if not key:
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        raw = open(path, "rb").read()
+        out = Cipher(algorithms.AES(key), modes.CBC(key)).decryptor().update(raw)
+        if not out:
+            return None
+        pad = out[-1]
+        if 1 <= pad <= 16 and out.endswith(bytes([pad]) * pad):
+            out = out[:-pad]
+        if out[:4] == b"wxgf" or out[:3] == _JPEG or out[:4] in (_PNG, _GIF, b"RIFF"):
+            return out
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def sticker_label(desc: str, attached: str = "") -> str:
+    """微信表情 XML 的 desc/attachedtext：只取自带标题短语，不调用模型。
+
+    desc 常是 base64 的 protobuf（如 default + 哈喽）；attachedtext 是自带说明。
+    取不到就返回空，调用方保留 [表情包]。
+    """
+    for idx, raw in enumerate((attached, desc)):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if idx == 1:
+            try:
+                b = base64.b64decode(s, validate=True)
+                txt = b.decode("utf-8", "ignore")
+                bits = re.findall(r"[一-鿿A-Za-z0-9][一-鿿A-Za-z0-9 ，。！？、~～_-]{0,30}", txt)
+                s = " ".join(x.strip() for x in bits if x.strip().lower() != "default")
+            except Exception:  # noqa: BLE001
+                pass
+        s = " ".join(s.split()).strip()
+        if s:
+            return s[:60]
+    return ""
+
+
+def _sticker_media(r, name: str) -> dict | None:
+    try:
+        base = int(r.get("local_type") or 0) & 0xFFFF
+    except (TypeError, ValueError):
+        return None
+    if base != 47:
+        return None
+    xml = _sticker_xml(r.get("message_content"))
+    if not xml:
+        return {"kind": "sticker", "text": "[表情包]", "sticker_error": "xml"}
+    import html
+    def attr(k):
+        m = re.search(r"(?:^|[ 	])" + k + r"\s*=\s*\"([^\"]*)\"", xml)
+        return html.unescape(m.group(1)).strip() if m else ""
+    md5 = attr("md5").lower()
+    label = sticker_label(attr("desc"), attr("attachedtext"))
+    out = {"kind": "sticker", "text": "[表情包]" + ((" 标题「" + label + "」") if label else ""),
+           "sticker_md5": md5, "sticker_label": label,
+           "sticker_width": attr("width"), "sticker_height": attr("height")}
+    if r.get("real_sender_id") == 4:
+        return out
+    src = _sticker_file(md5, r.get("create_time") or 0)
+    if not src:
+        out["sticker_error"] = "cache_missing"
+        return out
+    data = _decrypt_sticker(src)
+    if not data:
+        out["sticker_error"] = "decrypt_failed"
+        return out
+    if data[:4] == b"wxgf":
+        ext = ".wxgf"
+    elif data[:3] == _JPEG:
+        ext = ".jpg"
+    elif data[:4] == _PNG:
+        ext = ".png"
+    elif data[:4] == _GIF:
+        ext = ".gif"
+    elif data[:4] == b"RIFF":
+        ext = ".webp"
+    else:
+        ext = ".bin"
+    fid = "%s:%s" % (_wxid(), r.get("local_id"))
+    fname = "表情_%s%s" % (r.get("local_id"), ext)
+    tmp = Path("/tmp") / ("wx_sticker_" + str(r.get("local_id")) + ext)
+    try:
+        tmp.write_bytes(data)
+        entry = _register_file(fid, fname, str(tmp), len(data), name,
+                               r.get("create_time") or 0)
+    except OSError:
+        entry = None
+    if entry:
+        out.update({"file_id": fid, "file_name": fname, "file_path": entry.get("path") or "",
+                    "sticker_animated": ext in (".wxgf", ".gif")})
+    else:
+        out["sticker_error"] = "inbox_failed"
+    return out
+
+
 def _native_media(local_type, content) -> dict | None:
     """原生图片(type=3)/语音(type=34)的**事件级**解析，不做媒体解密。"""
     try:
@@ -493,14 +670,14 @@ def _find_file_on_disk(name: str, at: float, size: int) -> str:
     return ""
 
 
-DEFAULT_CHAT = os.environ.get("XK_DEFAULT_CHAT", "ChatName")
+DEFAULT_CHAT = os.environ.get("WLC_DEFAULT_CHAT", "ChatName")
 
 
 def messages(name: str = DEFAULT_CHAT, limit: int = 20, since_id: int = 0) -> list[dict]:
     username = resolve(name) or name
     table = "Msg_" + hashlib.md5(username.encode()).hexdigest()
     if since_id:
-        # 只返回水位之后的消息，按 local_id 升序；线上游用它拉离线 backlog。
+        # 只返回 since_id 之后的消息，按 local_id 升序；可用于一次拉取离线 backlog。
         rows = _q("message/message_0.db",
                   f"select local_id,server_id,local_type,create_time,real_sender_id,message_content from {table} where local_id > ? order by local_id asc limit ?",
                   (int(since_id), limit))
@@ -512,7 +689,20 @@ def messages(name: str = DEFAULT_CHAT, limit: int = 20, since_id: int = 0) -> li
     out = []
     for r in rows:
         # 文件卡片必须先判：type=6 的 appmsg 也能被 _message_text 当“链接”读出来，
-        # 但那是文件名，不是链接；漏判会让线只看到「【链接】TODO.md」且没有 file_id。
+        # 但那是文件名，不是链接；漏判会让调用方只看到「【链接】TODO.md」且没有 file_id。
+        _sticker = _sticker_media(r, name)
+        if _sticker:
+            row = {"id": r["local_id"], "time": r["create_time"],
+                   "sender_id": r["real_sender_id"],
+                   "side": "me" if r["real_sender_id"] == 4 else "them",
+                   "text": _sticker.get("text") or "[表情包]",
+                   "kind": "sticker"}
+            for k in ("file_id", "file_name", "file_path", "sticker_md5",
+                      "sticker_label", "sticker_animated", "sticker_error"):
+                if _sticker.get(k):
+                    row[k] = _sticker[k]
+            out.append(row)
+            continue
         _native = _native_media(r.get("local_type"), r.get("message_content"))
         info = _appmsg_file(r.get("message_content"))
         text = ""
@@ -583,10 +773,9 @@ def messages(name: str = DEFAULT_CHAT, limit: int = 20, since_id: int = 0) -> li
 
 
 def _message_text(local_type, content) -> str:
-    """文本直接给；微信 4.x 的链接/卡片是 zstd 压缩的 appmsg XML，解成人话。
+    """文本直接给；微信 4.x 的链接/卡片是 zstd 压缩的 appmsg XML，解成可读文本。
 
-    2026-12-02 现场：他发京东链接，`local_type != 1` 被整行丢掉，
-    线的水位直接跨过它，她只看到「我给你买个这个吧」——当然只能说“看不见”。
+    链接/卡片消息的 `local_type != 1`；不解压会丢掉整条消息，只留下后续文本。
     """
     raw = content
     if isinstance(raw, (bytes, bytearray)):

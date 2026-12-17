@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-LOG = logging.getLogger("xike")
+LOG = logging.getLogger("wechat-linux-channel")
 import array, contextlib, json, math, os, re, secrets, subprocess, threading, sys, time, wave
 try:
     import fcntl
@@ -27,9 +27,9 @@ from urllib.parse import urlparse, parse_qs, quote
 
 DISPLAY = os.environ.get("WECHAT_DISPLAY", ":99")
 ENV = dict(os.environ, DISPLAY=DISPLAY)
-#: 默认只绑回环；要在别的机器访问必须显式 XK_BRIDGE_HOST=0.0.0.0 并自负防火墙。
-HOST = os.environ.get("XK_BRIDGE_HOST", "127.0.0.1")
-#: 写接口 token；不设 env 时自动落盘一个，线从同一文件读。
+#: 默认只绑回环；要在别的机器访问必须显式 WLC_BRIDGE_HOST=0.0.0.0 并自负防火墙。
+HOST = os.environ.get("WLC_BRIDGE_HOST", "127.0.0.1")
+#: 写接口 token；不设 env 时自动落盘一个，客户端从同一文件读。
 _SHOTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "_shots")
 TOKEN_FILE = os.path.join(_SHOTS, "bridge_token")
@@ -37,7 +37,7 @@ BRIDGE_LOCK_FILE = os.path.join(_SHOTS, "bridge.lock")
 
 
 def _load_token() -> str:
-    tok = (os.environ.get("XK_BRIDGE_TOKEN") or "").strip()
+    tok = (os.environ.get("WLC_BRIDGE_TOKEN") or "").strip()
     if tok:
         return tok
     try:
@@ -54,7 +54,7 @@ def _load_token() -> str:
             f.write(tok)
         os.chmod(TOKEN_FILE, 0o600)
     except OSError:
-        # silent-ok: 落盘失败仍用内存 token；线读不到会 401，需显式设 env
+        # silent-ok: 落盘失败仍用内存 token；客户端读不到会 401，需显式设 env
         pass
     return tok
 
@@ -155,7 +155,7 @@ WIN = (261, 117, 916, 666)
 #: 录音/附件 Send 用**比例**而不是绝对像素：窗口归一化后仍可重算，升级/挪窗不漂。
 VOICE_BTN_RATIO = (808 / 916.0, 626 / 666.0)
 FILE_SEND_RATIO = (863 / 916.0, 636 / 666.0)
-VOICE_SINK = (os.environ.get("XK_VOICE_SINK") or "RDPSink").strip()
+VOICE_SINK = (os.environ.get("WLC_VOICE_SINK") or "RDPSink").strip()
 VOICE_SOURCE = VOICE_SINK + ".monitor"
 def _ratio_point(ratio):
     """比例坐标 → 当前归一化窗口的屏幕坐标。"""
@@ -180,8 +180,7 @@ def run(cmd, **kw):
 def _window_ids() -> list[str]:
     """找微信窗口：名称/class/中文名三种兜底，别只认 ^Weixin$。
 
-    2026-12-03：P0 试 AT-SPI 时重启微信，window 仍叫 Weixin；但历史现场
-    出现过标题变化/最大化后 search 不到的情况。这里多给两条命名路径，
+    重启或窗口最大化后，窗口标题/选择器可能变化；这里多给两条命名路径，
     找不到仍返回空，不猜。
     """
     for sel in (["--name", "^Weixin$"], ["--class", "Weixin"],
@@ -212,7 +211,7 @@ def _geometry_of(wid: str) -> dict:
         if {"WIDTH", "HEIGHT"} <= set(d) and _x >= 0 and _y >= 0:
             return {"x": _x, "y": _y, "w": d["WIDTH"], "h": d["HEIGHT"]}
     except Exception:                   # noqa: BLE001
-        # silent-ok: 读不到几何 = 这轮不输入，由上层报 window_geometry
+        # silent-ok: 读不到几何 = 这轮不输入，调用方会收到 window_geometry
         pass
     return {}
 
@@ -277,7 +276,7 @@ def atspi_title_matches(name: str) -> bool:
 def atspi_open_chat(name: str) -> bool:
     """用 AT-SPI 会话列表切会话，再用 XTest 点列表项坐标。
 
-    2026-12-04 实测：pywechat 的 snapshot 方式可行；关键是
+    关键点：
     - 必须 `Atspi.init()`；
     - 会话列表在树深 ~16 层（不能只走几层）；
     - 点之前先 activate 微信窗口；
@@ -379,7 +378,7 @@ def geometry_ok() -> bool:
 def shot(path):
     normalize()
     # scrot 不覆盖已存在文件（会写成 _NNN.png），而调用方永远读原路径 →
-    # 第二次起读到的都是旧图（2026-12-02 现场：chat_open 永远 False）。
+    # 第二次起读到的都是旧图（chat_open 会一直失败）。
     try:
         os.unlink(path)
     except OSError:
@@ -443,7 +442,7 @@ def messages():
 def find_chat(name):
     with LOCK:
         p="/tmp/wx_bridge_list.png"; shot(p); crop(p, "/tmp/wx_bridge_list_crop.png", SESSION, 3)
-        # 列表是浅灰字；直接 OCR 会漏（2026-12-02：整行会话名读不出来），先灰度+拉伸
+        # 列表是浅灰字；直接 OCR 会漏（整行会话名读不出来），先灰度+拉伸
         run(["convert", "/tmp/wx_bridge_list_crop.png", "-colorspace", "Gray",
              "-contrast-stretch", "2%x2%", "/tmp/wx_bridge_list_crop2.png"])
         rows=ocr_tsv("/tmp/wx_bridge_list_crop2.png")
@@ -689,7 +688,7 @@ def _find_atspi_button(label: str):
 def _wsl_path(path: str) -> str:
     """Windows 盘符 → WSL /mnt/x；普通 Linux 路径原样。"""
     p = str(path or "").strip()
-    m = re.match(r"^([A-Za-z]):[\/](.*)$", p)
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", p)
     if m:
         return "/mnt/%s/%s" % (m.group(1).lower(), m.group(2).replace("\\", "/"))
     return p
@@ -734,7 +733,7 @@ def _job_start(kind: str, fn, *args) -> dict:
 def send_file(to, path, client_msg_id: str = ""):
     """发文件：AT-SPI 切会话 → 剪贴板 text/uri-list → 粘贴 → AT-SPI 找 Send。
 
-    2026-12-04 实测：微信 Linux 接受 `file:///...` 的 text/uri-list 粘贴，
+    微信 Linux 接受 `file:///...` 的 text/uri-list 粘贴，
     会在输入区显示附件卡片；这比点系统文件选择器稳，也不需要文件对话框。
     """
     path = _wsl_path(path)
@@ -796,7 +795,7 @@ def send_file(to, path, client_msg_id: str = ""):
 
 
 def db_echo(to, text, t0, wait=10.0, base_id=0, allow_equal=False):
-    """回车后查库确认"她这条真的进库了"（WAL 会延迟，所以轮询）。"""
+    """回车后查库确认"这条真的进库了"（WAL 会延迟，所以轮询）。"""
     if linux_db is None:
         return False
     want = (text or "").strip()[:40]
@@ -838,7 +837,7 @@ def db_echo(to, text, t0, wait=10.0, base_id=0, allow_equal=False):
 def _send_impl(to, text):
     """先点开会话 → 输入框 → Enter → 查库确认。
 
-    失败契约（给上层重投用）：
+    失败状态（调用方据此决定是否重试）：
       not_sent   还没把正文送进输入框，确定没发
       maybe_sent 正文已进输入框 / 已按回车，但库确认失败
       sent       库里有这条（时间 >= 发送开始）
@@ -921,7 +920,7 @@ def _send_impl(to, text):
         _mark_send(ui_to, text, _st, f"{type(e).__name__}: {e}"[:120])
         return {"ok": False, "status": _st,
                 "may_have_sent": may, "why": f"{type(e).__name__}: {e}"}
-    # 2026-12-03 Phase 1：先等 DB 2.5s。确认到就直接 sent；
+    # 先等 DB 2.5s。确认到就直接 sent；
     # 确认不到仍回 unconfirmed，LinuxChannel 会异步再查，绝不把没进库的说成 sent。
     _confirmed = db_echo(ui_to, text, t0, wait=4.0,
                          base_id=base_id, allow_equal=True)
@@ -975,7 +974,7 @@ def _source_outputs() -> set[str]:
 
 def _audio_probe() -> bool:
     """向 RDPSink 播 0.2s 440Hz 小音；验证播放通路，不录音。"""
-    p = "/tmp/xike_audio_probe.wav"
+    p = "/tmp/wx_audio_probe.wav"
     try:
         n = 3200
         pcm = array.array("h", [int(3000 * math.sin(2 * math.pi * 440 * i / 16000))
@@ -1271,7 +1270,7 @@ def _split_wav(path: str, max_seconds: float = 50.0) -> list[str]:
             frames = r.readframes(step)
             if not frames:
                 break
-            out = "/tmp/xike_voice_part_%d.wav" % i
+            out = "/tmp/wx_voice_part_%d.wav" % i
             with wave.open(out, "wb") as w:
                 w.setparams(params)
                 w.writeframes(frames)
@@ -1383,7 +1382,7 @@ class H(BaseHTTPRequestHandler):
             elif u.path=="/status": self._j({"ok":True,"display":DISPLAY,"messages":messages()})
             elif u.path=="/health": self._j(health())
             elif u.path=="/messages":
-                chat=(q.get("chat") or [os.environ.get("XK_DEFAULT_CHAT", "ChatName")])[0]
+                chat=(q.get("chat") or [os.environ.get("WLC_DEFAULT_CHAT", "ChatName")])[0]
                 since_id=int((q.get("since_id") or ["0"])[0] or 0)
                 if linux_db is not None:
                     try: self._j({"ok":True,"source":"db","messages":linux_db.messages(chat, int((q.get("limit") or ["50"])[0]), since_id)}); return

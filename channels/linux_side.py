@@ -1,13 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Linux 微信线的"通道"：只认 bridge 的 HTTP 契约，不认 UIA、不认 Windows。
+"""Linux 微信通道：只认 bridge 的 HTTP 契约，不认 UIA、不认 Windows。
 
-为什么要有（2026-11-30）：Linux 线原来是个最小实现——DB 轮询 → 递主体 → 直接发，
-于是 Windows 线攒了两年的东西（发送队列的延迟/撤回/去重、连发合并、撤回账本）
-在 Linux 上**一个都没有**。而 `channels/sendqueue.py` 只认 `ch.send(t, text) -> bool`
-和 `t` 的几个字段，本来就是通道无关的；缺的只是一个"Linux 版通道"。
-
-bridge 契约（#72 在 WSL 侧实现，2026-11-30）：
+bridge 契约：
   GET /messages?chat=<chat>&limit=N
       {"ok":true,"source":"db","messages":[{"id":81,"time":...,"sender_id":1,
                                             "side":"them","text":"..."}]}
@@ -16,13 +11,12 @@ bridge 契约（#72 在 WSL 侧实现，2026-11-30）：
       · WAL 可能让刚发的消息晚一拍才出现——不是重复
   GET /send?to=<chat>&text=...
       {"ok":true,"status":"unconfirmed","may_have_sent":true,"why":"enter_sent"}
-      status 三态：not_sent / maybe_sent / unconfirmed
+      status 四态：sent / unconfirmed / maybe_sent / not_sent
 
-`send()` 的三态映射（上层只看 bool + `last_fail`）：
-  · unconfirmed（**Enter 已注入 X server，但窗口/库级都没确认**）→ True（当作发出去了，
-    **别重投**——重复比漏一条糟）。注意：它**不保证**微信真发了；日志里保留 unconfirmed，别写 sent。
-  · maybe_sent（粘贴/回车过程中异常）→ False，last_fail="maybe_sent"（不重投）
-  · not_sent（正文还没进输入框）→ False，last_fail="switch"（确定没发，可重投）
+`send(SendRequest)` 的映射：
+  · sent / unconfirmed（Enter 已注入，窗口/库级未确认）→ .ok=True，不重投
+  · maybe_sent（粘贴/回车过程中异常）→ .ok=False，不重投
+  · not_sent（正文没进输入框）→ .ok=False，可重投
 """
 from __future__ import annotations
 
@@ -39,23 +33,23 @@ from channels.contract import (E_LIMIT, E_MAYBE_SENT, E_NOT_SENT,
                                E_OFFLINE, E_UNCONFIRMED, Event, SendRequest,
                                SendResult)
 
-#: 默认真桥；线级 soak 可用 XK_BRIDGE_BASE 指向本地假桥（不碰微信/WSL）。
-BRIDGE = os.environ.get("XK_BRIDGE_BASE") or "http://127.0.0.1:8899"
-DEFAULT_CHAT = os.environ.get("XK_DEFAULT_CHAT", "ChatName")
+#: 默认 bridge 地址；soak/测试可用 WLC_BRIDGE_BASE 指向本地假 bridge（不碰微信/WSL）。
+BRIDGE = os.environ.get("WLC_BRIDGE_BASE") or "http://127.0.0.1:8899"
+DEFAULT_CHAT = os.environ.get("WLC_DEFAULT_CHAT", "ChatName")
 
 
 class LinuxChannel:
     """Linux 微信通道（HTTP → WSL bridge）。
 
-    只实现上层要用的那几个方法：`send()`、`messages()`、`human_delay()`。
+    只实现调用方要用的那几个方法：`send()`、`messages()`、`human_delay()`。
     """
 
-    quiet_gap = 5.0          # 跟 Windows 线一致：私聊静默 5 秒再开工
+    quiet_gap = 5.0          # 私聊静默 5 秒再开工
     is_linux = True
     name = "linux_wechat"
-    #: 平台物理间隔（不是人类化延迟；人类化延迟归上层）
+    #: 平台物理间隔（不是人类化延迟；人类化延迟由调用方决定）
     min_gap = 0.0
-    #: 能力声明（True/False/None=未知）。bridge 只吃文本，别的一律说清楚
+    #: 能力声明（True/False/None=未知）。bridge 支持文本/文件/图片/语音；表情发送等不支持
     caps = {"text": True, "file": True, "image": True, "voice": True, "sticker": False,
             "edit": False, "recall": False, "reaction": False, "typing": False,
             "multi_bubble": True, "read_receipt": None, "stream": False,
@@ -65,32 +59,30 @@ class LinuxChannel:
                  send_timeout: float | None = None):
         self.base = base.rstrip("/")
         self.timeout = float(timeout)
-        self.token = (os.environ.get("XK_BRIDGE_TOKEN") or "").strip()
+        self.token = (os.environ.get("WLC_BRIDGE_TOKEN") or "").strip()
         self._token_file = (Path(__file__).resolve().parents[1]
                             / "_shots" / "bridge_token")
         #: 发送等待上限（None = 老规则 10–15s）；测试/演练可调小，生产别动
         self.send_timeout = float(send_timeout) if send_timeout else None
-        #: unconfirmed 后的数据库回声核实（2026-12-01）：桥说"回车注入了"不等于
-        #: 微信里真有这条（22:30 现场：unconfirmed 但聊天里没有）。异步查库，只做
-        #: 判定+日志；是否推进水位由线决定。
+        #: unconfirmed 后异步查库核实：bridge 说"回车已注入"不等于消息真的进了库。
+        #: 只做判定+日志；是否推进游标由调用方决定。
         self.verify_pending = False
         self.verify_status = ""          # ok / missing / ""
         self.verify_delay = 6.0
-        #: 微信 DB 有 WAL 延迟（00:09 现场：6s 时库里还没有，其实已发出）→ 多试几次
+        #: 微信 DB 有 WAL 延迟，刚发送的消息可能稍后才查得到 → 多试几次
         self.verify_tries = 3
         self.verify_gap = 4.0
-        self.last_fail = ""
+        self.last_result = None
         self.last_status = ""          # bridge 原样状态（unconfirmed / maybe_sent / not_sent）
         self._timeouts = 0             # 连续超时次数（≥3 记一条，提示 bridge 可能挂了）
-        self.log = log if hasattr(log, "info") else logging.getLogger("xike")
+        self.log = log if hasattr(log, "info") else logging.getLogger("wechat-linux-channel")
 
     def _call(self, path: str, timeout: float):
         """GET → json，**带硬超时**。
 
-        2026-12-01 线上：Linux 线卡死 6 分钟，faulthandler 栈是
-        `http/client.py:1057 send`——`urlopen` 的 timeout 对某些阻塞写不生效
-        （WSL 侧 accept 了却不读时，send 会一直等）。这里把请求丢进线程，
-        `join(timeout)` 到点就走人：宁可这一轮当超时，也不让线卡住。
+        `urlopen` 的 timeout 对某些阻塞写不生效（WSL 侧 accept 了却不读时，
+        send 会一直等）。这里把请求丢进线程，`join(timeout)` 到点就走人：
+        宁可这一轮当超时，也不让调用卡住。
         """
         box: dict = {}
 
@@ -130,8 +122,8 @@ class LinuxChannel:
         """读最近的消息（`side` 有 them / me）。读失败返回空列表——调用方下一轮再试。"""
         try:
             # 轮询是每秒一次：单次最多等 5 秒（本地 bridge 正常 <1s）。
-            # 卡住时宁可这一秒空手，也别让主循环一步 20 秒。
-            # `since_id`（2026-12-01 #72）：只取 id > watermark 的，离线 backlog 直接拉到，
+            # 卡住时宁可这一秒返回空，也别让调用方一次等 20 秒。
+            # `since_id`：只取 id > since_id 的，离线 backlog 直接拉到，
             # 不用每次拉 80 条再过滤；不传就是旧的"最新 limit 条"行为。
             _q = "/messages?chat=%s&limit=%d" % (quote(chat), int(limit))
             if since_id is not None:
@@ -141,13 +133,13 @@ class LinuxChannel:
             rows = [dict(m) for m in (data.get("messages") or [])
                     if isinstance(m, dict)]
             # §1.4 读语义由通道自己保证：整数 id、id>since、升序、最多 limit；
-            # 不能信 bridge 恰好按这个顺序返回，否则线会把旧消息再喂一遍。
+            # 不能信 bridge 恰好按这个顺序返回，否则调用方会把旧消息再处理一遍。
             out = []
             for m in rows:
                 try:
                     mid = int(m.get("id"))
                 except (TypeError, ValueError):
-                    # silent-ok: 没有整数 id 的脏行不能进水位；跳过，下一轮 bridge 再给
+                    # silent-ok: 没有整数 id 的脏行不能进游标；跳过，下一轮 bridge 再给
                     continue
                 if since_id is not None and mid <= int(since_id):
                     continue
@@ -156,7 +148,7 @@ class LinuxChannel:
             out.sort(key=lambda m: m["id"])
             if limit is not None and int(limit) > 0:
                 # 有 since：bridge 返回的是“最早 N 条”，只能取前 N，不能取后 N
-                # （否则 backlog 会被跳过、水位却推进，消息永久丢）。
+                # （否则 backlog 会被跳过、游标却推进，消息永久丢）。
                 # 无 since：bridge 返回“最新 N 条”，取后 N 等价，仍升序返回。
                 out = out[:int(limit)] if since_id is not None else out[-int(limit):]
             return out
@@ -175,20 +167,17 @@ class LinuxChannel:
                               % (quote(chat), quote(path),
                                  quote(client_msg_id or "")), _lim)
         except Exception as e:        # noqa: BLE001
-            self.last_fail = "maybe_sent"
             return SendResult(status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT,
                               why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
         if data.get("ok"):
-            self.last_fail = ""
             _why = "already_sent" if data.get("duplicate") else str(
                 data.get("why") or "file_sent")
             if str(data.get("status") or "") == "sent":
                 return SendResult(status="sent", may_have_sent=True, why=_why)
             return SendResult(status="unconfirmed", may_have_sent=True,
                               code=E_UNCONFIRMED, why=_why)
-        self.last_fail = "switch"
         return SendResult(status="not_sent", may_have_sent=False,
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "file_not_sent"))
@@ -218,13 +207,11 @@ class LinuxChannel:
                               % (quote(chat), quote(path),
                                  quote(client_msg_id or "")), _lim)
         except Exception as e:        # noqa: BLE001
-            self.last_fail = "maybe_sent"
             return SendResult(status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT,
                               why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
         if data.get("ok"):
-            self.last_fail = ""
             _why = "already_sent" if data.get("duplicate") else str(
                 data.get("why") or "image_sent")
             if str(data.get("status") or "") == "sent":
@@ -232,7 +219,6 @@ class LinuxChannel:
                                   why=_why)
             return SendResult(status="unconfirmed", may_have_sent=True,
                               code=E_UNCONFIRMED, why=_why)
-        self.last_fail = "switch"
         return SendResult(status="not_sent", may_have_sent=False,
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "image_not_sent"))
@@ -247,13 +233,11 @@ class LinuxChannel:
                               % (quote(chat), quote(path),
                                  quote(client_msg_id or "")), _lim)
         except Exception as e:        # noqa: BLE001
-            self.last_fail = "maybe_sent"
             return SendResult(status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT,
                               why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
         if data.get("ok"):
-            self.last_fail = ""
             _why = "already_sent" if data.get("duplicate") else str(
                 data.get("why") or "voice_sent")
             _st = str(data.get("status") or "unconfirmed")
@@ -265,13 +249,12 @@ class LinuxChannel:
                                   code=E_MAYBE_SENT, why=_why)
             return SendResult(status="unconfirmed", may_have_sent=True,
                               code=E_UNCONFIRMED, why=_why)
-        self.last_fail = "switch"
         return SendResult(status="not_sent", may_have_sent=False,
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "voice_not_sent"))
 
-    def send_request(self, req: SendRequest) -> SendResult:
-        """契约发送：**只尝试一次**，不重试、不 sleep（边界见 PROTOCOL §11）。"""
+    def _send_once(self, req: SendRequest) -> SendResult:
+        """单次平台动作：只尝试一次，不重试、不 sleep。"""
         _images = [p.path for p in req.parts if p.type == "image" and p.path]
         if _images:
             return self.send_image(req.chat_id or DEFAULT_CHAT, _images[0],
@@ -295,14 +278,13 @@ class LinuxChannel:
             data = self._call("/send?to=%s&text=%s" % (quote(chat), quote(txt)),
                               _send_lim)
         except Exception as e:      # noqa: BLE001
-            self.last_fail = "maybe_sent"
             self.log.warning("[%s] bridge 发送异常（当作可能已发）：%s", chat, e)
             return SendResult(status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT, why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
         if self.last_status == "sent":
-            # 桥的 sent 也带 may_have_sent=True（2026-12-02：先判 sent，
-            # 否则会被下面的分支当成 maybe_sent，日志写“发送没成功”）。
+            # bridge 的 sent 也带 may_have_sent=True；先判 sent，
+            # 否则会被下面的分支当成 maybe_sent，日志写“发送没成功”。
             return SendResult(status="sent", may_have_sent=True,
                               platform_id=str(data.get("msg_id") or ""),
                               why=str(data.get("why") or ""))
@@ -313,7 +295,6 @@ class LinuxChannel:
                 self._start_verify(chat, txt)
                 return SendResult(status="unconfirmed", may_have_sent=True,
                                   code=E_UNCONFIRMED, why=str(data.get("why") or ""))
-            self.last_fail = "maybe_sent"
             self.log.warning("[%s] bridge 说 %s（可能已发，不重投）：%s",
                              chat, status or "?", data.get("why") or "")
             return SendResult(status="maybe_sent", may_have_sent=True,
@@ -322,11 +303,10 @@ class LinuxChannel:
             return SendResult(status="sent", may_have_sent=True,
                               platform_id=str(data.get("msg_id") or ""),
                               why=str(data.get("why") or ""))
-        self.last_fail = "switch"          # 确定没发（正文没进输入框）
         self.log.warning("[%s] bridge 说没发出去：%s", chat, data.get("why") or data)
         _why = str(data.get("why") or "")
         _low = _why.lower()
-        # 2026-12-01：把桥的"原因"映射成稳定 code（重试策略表靠它决定退避）
+        # 把 bridge 的原因映射成稳定 code（供调用方决定退避）
         if "limit" in _low or "rate" in _low or "too many" in _low:
             _code = E_LIMIT
         elif "offline" in _low or "no_bridge" in _low or "connect" in _low:
@@ -336,11 +316,23 @@ class LinuxChannel:
         return SendResult(status="not_sent", may_have_sent=False,
                           code=_code, why=_why)
 
-    def _start_verify(self, chat: str, txt: str) -> None:
-        """unconfirmed 后过 `verify_delay` 秒查库：她这句话到底在不在。
+    def send(self, req: SendRequest) -> SendResult:
+        """标准通道发送：只走一次平台动作，结果一律 `SendResult`。"""
+        try:
+            res = self._send_once(req)
+        except Exception as e:      # noqa: BLE001
+            res = SendResult(status="maybe_sent", may_have_sent=True,
+                             code=E_MAYBE_SENT,
+                             why="%s: %s" % (type(e).__name__, e))
+        self.last_result = res
+        self.last_status = res.status
+        return res
 
-        只做判定（`verify_status`），不重投——重复比漏一句更糟；线根据它决定
-        推不推水位（missing 时水位不推进，重启会重放）。
+    def _start_verify(self, chat: str, txt: str) -> None:
+        """unconfirmed 后过 `verify_delay` 秒查库：这条消息到底在不在。
+
+        只做判定（`verify_status`），不重投；调用方根据它决定是否推进游标
+        （missing 时游标不推进，重启会重放）。
         """
         self.verify_pending = True
         self.verify_status = ""
@@ -364,26 +356,12 @@ class LinuxChannel:
                 self.log.warning("[%s] unconfirmed 且重试%d次库里仍没有这句（可能没真发出去）",
                                  chat, max(1, int(self.verify_tries)))
             except Exception as e:      # noqa: BLE001
-                # silent-ok: 核实失败不能影响发送结果（只影响水位决定）
+                # silent-ok: 核实失败不能影响发送结果（只影响游标决定）
                 self.log.debug("unconfirmed 回声核实失败：%s", e)
             finally:
                 self.verify_pending = False
 
         threading.Thread(target=_work, name="bridge-verify", daemon=True).start()
-
-    def send(self, t, text: str) -> bool:
-        """兼容老签名（上层还在用）。语义不变：True = 当发出去了，不重投。"""
-        chat = getattr(t, "display", "") or getattr(t, "username", "") or DEFAULT_CHAT
-        try:
-            res = self.send_request(SendRequest.text(chat, text))
-        except Exception:               # noqa: BLE001
-            # 老路径自己兜住：返回 False + last_fail，别让队列线程吃异常
-            self.last_fail = "maybe_sent"
-            return False
-        self.last_fail = ""
-        if not res.ok:
-            self.last_fail = "maybe_sent" if res.status == "maybe_sent" else "switch"
-        return bool(res.ok)
 
     # ---------------------------------------------------------------- 契约读/健康
     def poll(self, chat_id: str, since: int | None = None,
@@ -417,21 +395,18 @@ class LinuxChannel:
 
     def health(self) -> dict:
         """无副作用、非阻塞。`alive != ready`：有 fail 就算 degraded。"""
+        _res = self.last_result
+        _bad = bool(_res is not None and not _res.ok)
         return {"name": self.name,
-                "state": "degraded" if self.last_fail else "ready",
-                "last_fail": self.last_fail, "last_status": self.last_status,
+                "state": "degraded" if _bad else "ready",
+                "last_status": self.last_status,
+                "last_code": str(getattr(_res, "code", "") or ""),
                 "timeouts": int(self._timeouts or 0)}
 
     # ---------------------------------------------------------------- 节奏
     def human_delay(self, out: str, incoming_chars: int = 0) -> float:
-        """独立参考实现不绑定任何 persona/群聊节奏；上层可覆盖。"""
+        """本仓库不绑定具体对话节奏；调用方可覆盖。"""
         return 1.0
 
     def now(self) -> float:
         return time.time()
-
-
-class _Shim:
-    """`reply_delay` 只读 target 的 `last_in_at`；群聊这里用不上，给个壳。"""
-
-    last_in_at = 0.0

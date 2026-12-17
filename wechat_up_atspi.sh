@@ -1,11 +1,11 @@
 #!/bin/bash
-# 启动一个带 AT-SPI 的微信（WSL 侧，由 watchdog 调用）。
+# 启动一个带 AT-SPI 的微信（WSL 侧）。
 #
-# 2026-12-04：AT-SPI 树只有在微信进程与 at-spi-bus-launcher 共用同一个
-# 持久 session bus 时才完整；`dbus-run-session` 的临时 bus 会让树只剩导航栏。
+# AT-SPI 树只有在微信进程与 at-spi-bus-launcher 共用同一个持久 session bus
+# 时才完整；`dbus-run-session` 的临时 bus 会让树只剩导航栏。
 set -u
 
-RUNTIME="${XK_WX_RUNTIME:-/tmp/xike-wx-runtime}"
+RUNTIME="${WLC_WX_RUNTIME:-/tmp/wechat-linux-channel-runtime}"
 BUS="unix:path=$RUNTIME/bus"
 mkdir -p "$RUNTIME"; chmod 700 "$RUNTIME"
 
@@ -42,5 +42,5 @@ export AT_SPI_BUS_ADDRESS="$A11Y"
 printf '%s' "$BUS" >/tmp/wx_dbus_addr
 printf '%s' "$A11Y" >/tmp/wx_atspi_addr
 
-# 3) 启动微信；exec 保持 PID/日志由 watchdog 管
-exec "${XK_WECHAT_BIN:-/opt/wechat/wechat}" --no-sandbox
+# 3) 启动微信；exec 保持 PID/日志由调用方管理
+exec "${WLC_WECHAT_BIN:-/opt/wechat/wechat}" --no-sandbox

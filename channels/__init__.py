@@ -1,1 +1,1 @@
-"""Linux WeChat 4.x hand reference package."""
+"""Linux WeChat 4.x message channel package."""

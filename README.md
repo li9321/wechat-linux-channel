@@ -18,7 +18,7 @@ Python 3.11+：Python 3.14 使用标准库 `compression.zstd`；3.11–3.13 由 
 | 表情包接收 | ✅ | `local_type=47` 的 `<emoji>` XML；解密 emoticon 缓存并落盘，返回文件、md5、微信标题与静/动标识 |
 | 表情包发送 | ❌ | 未实现 |
 | 发送回执 | ✅ | 按消息类型查库确认 |
-| 发送幂等 | ✅ | 文本/文件/图片/语音使用 `client_msg_id`；bridge 落盘，10 分钟内同 id 返回上次结果 |
+| 发送幂等 | ✅ | 文本/文件/图片/语音按 `chat + client_msg_id` 幂等；bridge 落盘，10 分钟内同键返回上次结果 |
 | 自检 | ✅ | `/selftest`，含音频试播和可选深度录音 |
 | 异步发送 | ✅ | 文件/图片可选 `async=1` + `/job` |
 | 多会话调度 | ❌ | 当前为单会话通道 |
@@ -62,7 +62,7 @@ wechat_up_atspi.sh  启动带 AT-SPI 的微信
 
 ```bash
 sudo apt install xvfb openbox at-spi2-core xdotool xclip scrot \
-  tesseract-ocr tesseract-ocr-chi-sim pulseaudio-utils \
+  imagemagick tesseract-ocr tesseract-ocr-chi-sim pulseaudio-utils \
   python3-gi gir1.2-atspi-2.0
 ```
 
@@ -93,7 +93,7 @@ export WLC_DEFAULT_CHAT=<默认会话名>
 常用：
 
 ```bash
-export WECHAT_DISPLAY=:99
+export WLC_DISPLAY=:99        # 兼容旧名 WECHAT_DISPLAY
 export WLC_BRIDGE_HOST=127.0.0.1
 export WLC_VOICE_SINK=RDPSink
 export WLC_WCDB_TOOL=/root/wcdb-key-tool/wcdb_key_tool.py
@@ -161,7 +161,7 @@ python -X utf8 tools/selftest.py --deep  # 点一次录音并取消
 ## 回归检查
 
 ```bash
-python -m compileall -q channels examples tools
+python -m compileall -q channels examples tools tests
 python -m unittest discover -s tests -v
 bash -n wechat_up_atspi.sh
 ```
@@ -174,12 +174,17 @@ from channels.linux_side import LinuxChannel
 
 ch = LinuxChannel()                       # 默认 http://127.0.0.1:8899
 print(ch.health())
-print(ch.send(SendRequest.text("文件传输助手", "hello")))
-print(ch.send_file("文件传输助手", "/path/to/file.txt"))
-print(ch.send_image("文件传输助手", "/path/to/image.png"))
-print(ch.send_voice("文件传输助手", "/path/to/voice.wav"))
+
+# 建议显式传 client_msg_id；重试同一条时继续复用同一个 id。
+req = SendRequest.text("文件传输助手", "hello", client_msg_id="demo-text-1")
+print(ch.send(req))
+print(ch.send_file("文件传输助手", "/path/to/file.txt", client_msg_id="demo-file-1"))
+print(ch.send_image("文件传输助手", "/path/to/image.png", client_msg_id="demo-image-1"))
+print(ch.send_voice("文件传输助手", "/path/to/voice.wav", client_msg_id="demo-voice-1"))
 ```
 
+直接调用 `send_file/send_image/send_voice` 且不传 `client_msg_id` 时会自动生成；返回值
+`SendResult.client_msg_id` 带回本次使用的 id（重试时请显式复用原 id，不要换新 id）。
 `send()` 返回 `SendResult`，不是 `bool`；状态与错误码见下面「返回状态」。
 
 完整示例见 [examples/client.py](examples/client.py)。
@@ -222,7 +227,7 @@ X-Bridge-Token: <token>
 {"ok": true, "status": "accepted", "job_id": "..."}
 ```
 
-`/messages` 正常从数据库读取；数据库读失败时，只有确认当前打开的会话就是请求的 `chat` 才回退 OCR，并返回 `source: "ocr"`；否则返回 503，避免把别的会话内容当成请求会话。
+`/messages` 正常从数据库读取；数据库读失败时，只有确认当前打开的会话就是请求的 `chat` 才回退 OCR，响应标 `source: "ocr"`，OCR 行带当前屏幕内的负合成 `id`、抓取时间和 `source`，`limit` 生效；`since_id` 是 DB 游标，OCR 无法应用，响应会标 `since_id_ignored: true`，客户端会保留行并记录提示，不会静默丢光。当前会话不匹配时返回 503，避免串会话。
 
 ## 返回状态
 
@@ -310,6 +315,7 @@ message/media_*.db VoiceInfo.voice_data → SILK 文件（语音转文字不在�
 - 使用 token 并保持 `127.0.0.1`；
 - 不要在主力账号上高频、批量发送；
 - 不要提交 `_shots/`、DB key、图片 seed 或聊天记录；
-- `WLC_DB_PLAIN` 默认 `/tmp/wxdb_plain` 是解密后的明文 SQLite；本仓库把缓存文件和 inbox 文件权限收紧到 `0600`、目录 `0700`，但仍建议指向 tmpfs/受控目录，避免共享路径，并自行清理；
+- `WLC_DB_PLAIN` 默认 `/tmp/wxdb_plain` 是解密后的明文 SQLite；本仓库把缓存文件和 inbox 文件权限收紧到 `0600`、目录 `0700`，但旧版本遗留文件会在读取/启动时补 chmod；仍建议指向 tmpfs/受控目录，避免共享路径，并自行清理；
+- bridge 的截图/裁剪/试音文件已放进 0700 私有临时目录并在进程退出清理；临时图片/语音/表情文件为唯一临时文件、`0600`，用后删除；
 - 入站 inbox 默认 7 天/200 个自动清理；DB 解密缓存不自动删除；
 - 客户端自动化可能违反平台条款，存在封号风险。

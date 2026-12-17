@@ -147,6 +147,7 @@ class SendResult:
     retry_after: float = 0.0
     code: str = ""
     why: str = ""
+    client_msg_id: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -159,7 +160,8 @@ class SendResult:
     def to_dict(self) -> dict:
         return {"status": self.status, "may_have_sent": self.may_have_sent,
                 "platform_id": self.platform_id, "retry_after": self.retry_after,
-                "code": self.code, "why": self.why}
+                "code": self.code, "why": self.why,
+                "client_msg_id": self.client_msg_id}
 
     @classmethod
     def from_dict(cls, d: dict) -> "SendResult":
@@ -168,7 +170,8 @@ class SendResult:
                    may_have_sent=bool(d.get("may_have_sent")),
                    platform_id=str(d.get("platform_id") or ""),
                    retry_after=float(d.get("retry_after") or 0.0),
-                   code=str(d.get("code") or ""), why=str(d.get("why") or ""))
+                   code=str(d.get("code") or ""), why=str(d.get("why") or ""),
+                   client_msg_id=str(d.get("client_msg_id") or ""))
 
 
 @runtime_checkable

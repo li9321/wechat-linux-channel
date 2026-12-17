@@ -24,6 +24,7 @@ import functools
 import json
 import logging
 import os
+import uuid
 import threading
 import time
 from pathlib import Path
@@ -89,6 +90,10 @@ class LinuxChannel:
         self._verify_gen = 0
         self.last_result = None
         self.last_status = ""          # bridge 原样状态（unconfirmed / maybe_sent / not_sent）
+        self.last_read_error = ""      # 最近一次读消息失败原因；成功时清空
+        self.last_source = ""          # 最近一次读消息来源：db / ocr / ""
+        #: 最多允许 8 个卡住的 bridge 调用线程；超时线程未退出前占着槽位，避免无限累积。
+        self._call_slots = threading.BoundedSemaphore(8)
         self._timeouts = 0             # 连续超时次数（≥3 记一条，提示 bridge 可能挂了）
         self.log = log if hasattr(log, "info") else logging.getLogger("wechat-linux-channel")
 
@@ -100,6 +105,14 @@ class LinuxChannel:
         宁可这一轮当超时，也不让调用卡住。
         """
         box: dict = {}
+        if not self._call_slots.acquire(blocking=False):
+            raise TimeoutError("bridge 调用线程已满（8 个未退出）")
+        released = {"done": False}
+
+        def _release() -> None:
+            if not released["done"]:
+                released["done"] = True
+                self._call_slots.release()
 
         def _work() -> None:
             try:
@@ -116,9 +129,15 @@ class LinuxChannel:
                     box["data"] = json.loads(r.read().decode("utf-8"))
             except Exception as e:      # noqa: BLE001
                 box["err"] = e
+            finally:
+                _release()
 
         th = threading.Thread(target=_work, name="bridge-call", daemon=True)
-        th.start()
+        try:
+            th.start()
+        except Exception:
+            _release()
+            raise
         th.join(max(1.0, float(timeout)))
         if th.is_alive():
             self._timeouts += 1
@@ -145,8 +164,32 @@ class LinuxChannel:
                 _q += "&since_id=%d" % int(since_id)
             data = self._call(_q, min(self.timeout, 5.0))
             self._timeouts = 0
+            if data.get("ok") is False:
+                self.last_read_error = str(data.get("err") or "bridge_error")
+                self.log.warning("读消息失败：%s", self.last_read_error)
+                return []
+            self.last_read_error = ""
+            source = str(data.get("source") or "")
+            self.last_source = source
             rows = [dict(m) for m in (data.get("messages") or [])
                     if isinstance(m, dict)]
+            if source == "ocr":
+                # OCR 行没有 DB local_id；bridge 给的是当前屏幕内的负合成 id。
+                # 保留它们，不按 int(id) 丢掉；since_id 是 DB 游标，OCR 明确忽略并提示。
+                out = []
+                for i, m in enumerate(rows):
+                    try:
+                        mid = int(m.get("id"))
+                    except (TypeError, ValueError):
+                        mid = -(len(rows) - i)
+                    m["id"] = mid
+                    m["source"] = "ocr"
+                    out.append(m)
+                if since_id is not None and int(since_id) > 0:
+                    self.last_read_error = "ocr_fallback_since_id_ignored"
+                if limit is not None and int(limit) > 0:
+                    out = out[-int(limit):]
+                return out
             # §1.4 读语义由通道自己保证：整数 id、id>since、升序、最多 limit；
             # 不能信 bridge 恰好按这个顺序返回，否则调用方会把旧消息再处理一遍。
             out = []
@@ -154,7 +197,7 @@ class LinuxChannel:
                 try:
                     mid = int(m.get("id"))
                 except (TypeError, ValueError):
-                    # silent-ok: 没有整数 id 的脏行不能进游标；跳过，下一轮 bridge 再给
+                    # silent-ok: 没有整数 id 的 DB 脏行不能进游标；跳过，下一轮 bridge 再给
                     continue
                 if since_id is not None and mid <= int(since_id):
                     continue
@@ -168,8 +211,8 @@ class LinuxChannel:
                 out = out[:int(limit)] if since_id is not None else out[-int(limit):]
             return out
         except Exception as e:        # noqa: BLE001
-            # silent-ok: bridge 没起 / WSL 在重启时读不到消息，下一轮轮询会补上
-            self.log.debug("读消息失败（下一轮再试）：%s", e)
+            self.last_read_error = "%s: %s" % (type(e).__name__, e)
+            self.log.warning("读消息失败（下一轮再试）：%s", e)
             return []
 
     # ---------------------------------------------------------------- 发
@@ -177,13 +220,15 @@ class LinuxChannel:
     def send_file(self, chat: str, path: str, *, client_msg_id: str = "",
                   timeout: float | None = None) -> SendResult:
         """发本地文件；bridge 用 text/uri-list + Send。返回 unconfirmed 不伪报 sent。"""
+        _cid = str(client_msg_id or "").strip() or uuid.uuid4().hex
         _lim = timeout or min(max(self.timeout, 10.0), 30.0)
         try:
+            _sent_at = time.time()
             data = self._call("/send_file?to=%s&path=%s&client_msg_id=%s"
                               % (quote(chat), quote(path),
-                                 quote(client_msg_id or "")), _lim)
+                                 quote(_cid)), _lim)
         except Exception as e:        # noqa: BLE001
-            return SendResult(status="maybe_sent", may_have_sent=True,
+            return SendResult(client_msg_id=_cid, status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT,
                               why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
@@ -191,24 +236,35 @@ class LinuxChannel:
             _why = "already_sent" if data.get("duplicate") else str(
                 data.get("why") or "file_sent")
             if str(data.get("status") or "") == "sent":
-                return SendResult(status="sent", may_have_sent=True, why=_why)
-            return SendResult(status="unconfirmed", may_have_sent=True,
+                return SendResult(client_msg_id=_cid, status="sent", may_have_sent=True, why=_why)
+            if not data.get("duplicate"):
+                self._start_verify(chat, "", base_id=int(data.get("base_id") or 0),
+                                   sent_at=_sent_at, kind="file")
+            return SendResult(client_msg_id=_cid, status="unconfirmed", may_have_sent=True,
                               code=E_UNCONFIRMED, why=_why)
-        return SendResult(status="not_sent", may_have_sent=False,
+        return SendResult(client_msg_id=_cid, status="not_sent", may_have_sent=False,
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "file_not_sent"))
 
     def send_file_async(self, chat: str, path: str, *,
                         client_msg_id: str = "") -> dict:
         """异步发文件：返回 accepted+job_id，用 job() 查结果。"""
-        return self._call("/send_file?async=1&to=%s&path=%s&client_msg_id=%s"
-                          % (quote(chat), quote(path), quote(client_msg_id or "")), 10.0)
+        _cid = str(client_msg_id or "").strip() or uuid.uuid4().hex
+        data = self._call("/send_file?async=1&to=%s&path=%s&client_msg_id=%s"
+                          % (quote(chat), quote(path), quote(_cid)), 10.0)
+        if isinstance(data, dict):
+            data["client_msg_id"] = _cid
+        return data
 
     def send_image_async(self, chat: str, path: str, *,
                          client_msg_id: str = "") -> dict:
         """异步发图片：返回 accepted+job_id，用 job() 查结果。"""
-        return self._call("/send_image?async=1&to=%s&path=%s&client_msg_id=%s"
-                          % (quote(chat), quote(path), quote(client_msg_id or "")), 10.0)
+        _cid = str(client_msg_id or "").strip() or uuid.uuid4().hex
+        data = self._call("/send_image?async=1&to=%s&path=%s&client_msg_id=%s"
+                          % (quote(chat), quote(path), quote(_cid)), 10.0)
+        if isinstance(data, dict):
+            data["client_msg_id"] = _cid
+        return data
 
     def job(self, job_id: str) -> dict:
         """查异步发送任务；任务不存在返回 job:None。"""
@@ -218,13 +274,15 @@ class LinuxChannel:
     def send_image(self, chat: str, path: str, *, client_msg_id: str = "",
                    timeout: float | None = None) -> SendResult:
         """发原生图片；bridge 剪贴板 image/png + 粘贴 + Send。"""
+        _cid = str(client_msg_id or "").strip() or uuid.uuid4().hex
         _lim = timeout or min(max(self.timeout, 10.0), 35.0)
         try:
+            _sent_at = time.time()
             data = self._call("/send_image?to=%s&path=%s&client_msg_id=%s"
                               % (quote(chat), quote(path),
-                                 quote(client_msg_id or "")), _lim)
+                                 quote(_cid)), _lim)
         except Exception as e:        # noqa: BLE001
-            return SendResult(status="maybe_sent", may_have_sent=True,
+            return SendResult(client_msg_id=_cid, status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT,
                               why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
@@ -232,11 +290,14 @@ class LinuxChannel:
             _why = "already_sent" if data.get("duplicate") else str(
                 data.get("why") or "image_sent")
             if str(data.get("status") or "") == "sent":
-                return SendResult(status="sent", may_have_sent=True,
+                return SendResult(client_msg_id=_cid, status="sent", may_have_sent=True,
                                   why=_why)
-            return SendResult(status="unconfirmed", may_have_sent=True,
+            if not data.get("duplicate"):
+                self._start_verify(chat, "", base_id=int(data.get("base_id") or 0),
+                                   sent_at=_sent_at, kind="image")
+            return SendResult(client_msg_id=_cid, status="unconfirmed", may_have_sent=True,
                               code=E_UNCONFIRMED, why=_why)
-        return SendResult(status="not_sent", may_have_sent=False,
+        return SendResult(client_msg_id=_cid, status="not_sent", may_have_sent=False,
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "image_not_sent"))
 
@@ -244,14 +305,16 @@ class LinuxChannel:
     def send_voice(self, chat: str, path: str, *, client_msg_id: str = "",
                    timeout: float | None = None) -> SendResult:
         """发原生语音：bridge 点录音、灌 TTS、回车。返回 unconfirmed 不伪报 sent。"""
+        _cid = str(client_msg_id or "").strip() or uuid.uuid4().hex
         # 长 WAV 会被 bridge 按 50s 分片逐条发，事务必须等完所有分片。
         _lim = timeout or 340.0
         try:
+            _sent_at = time.time()
             data = self._call("/send_voice?to=%s&path=%s&client_msg_id=%s"
                               % (quote(chat), quote(path),
-                                 quote(client_msg_id or "")), _lim)
+                                 quote(_cid)), _lim)
         except Exception as e:        # noqa: BLE001
-            return SendResult(status="maybe_sent", may_have_sent=True,
+            return SendResult(client_msg_id=_cid, status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT,
                               why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
@@ -260,19 +323,26 @@ class LinuxChannel:
                 data.get("why") or "voice_sent")
             _st = str(data.get("status") or "unconfirmed")
             if _st == "sent":
-                return SendResult(status="sent", may_have_sent=True,
+                return SendResult(client_msg_id=_cid, status="sent", may_have_sent=True,
                                   code="", why=_why)
             if _st == "maybe_sent":
-                return SendResult(status="maybe_sent", may_have_sent=True,
+                return SendResult(client_msg_id=_cid, status="maybe_sent", may_have_sent=True,
                                   code=E_MAYBE_SENT, why=_why)
-            return SendResult(status="unconfirmed", may_have_sent=True,
+            if not data.get("duplicate"):
+                self._start_verify(chat, "", base_id=int(data.get("base_id") or 0),
+                                   sent_at=_sent_at, kind="voice")
+            return SendResult(client_msg_id=_cid, status="unconfirmed", may_have_sent=True,
                               code=E_UNCONFIRMED, why=_why)
-        return SendResult(status="not_sent", may_have_sent=False,
+        return SendResult(client_msg_id=_cid, status="not_sent", may_have_sent=False,
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "voice_not_sent"))
 
     def _send_once(self, req: SendRequest) -> SendResult:
         """单次平台动作：只尝试一次，不重试、不 sleep。"""
+        if len(req.parts) > 1:
+            return SendResult(client_msg_id=req.client_msg_id, status="not_sent",
+                              may_have_sent=False, code=E_NOT_SENT,
+                              why="multi_part_unsupported")
         _images = [p.path for p in req.parts if p.type == "image" and p.path]
         if _images:
             return self.send_image(req.chat_id or DEFAULT_CHAT, _images[0],
@@ -287,7 +357,7 @@ class LinuxChannel:
                                   client_msg_id=req.client_msg_id)
         txt = (req.text_of() or "").strip()
         if not txt:
-            return SendResult(status="sent", may_have_sent=True, why="empty")
+            return SendResult(client_msg_id=req.client_msg_id, status="sent", may_have_sent=True, why="empty")
         chat = req.chat_id or DEFAULT_CHAT
         try:
             # 发送最多等 15 秒：超过就当"可能已发"（不重投），别让发送线程挂太久
@@ -298,7 +368,7 @@ class LinuxChannel:
                 quote(chat), quote(txt), quote(req.client_msg_id or "")), _send_lim)
         except Exception as e:      # noqa: BLE001
             self.log.warning("[%s] bridge 发送异常（当作可能已发）：%s", chat, e)
-            return SendResult(status="maybe_sent", may_have_sent=True,
+            return SendResult(client_msg_id=req.client_msg_id, status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT, why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
         _why = ("already_sent" if data.get("duplicate")
@@ -306,7 +376,7 @@ class LinuxChannel:
         if self.last_status == "sent":
             # bridge 的 sent 也带 may_have_sent=True；先判 sent，
             # 否则会被下面的分支当成 maybe_sent，日志写“发送没成功”。
-            return SendResult(status="sent", may_have_sent=True,
+            return SendResult(client_msg_id=req.client_msg_id, status="sent", may_have_sent=True,
                               platform_id=str(data.get("msg_id") or ""),
                               why=_why)
         if data.get("may_have_sent"):
@@ -317,14 +387,14 @@ class LinuxChannel:
                     self._start_verify(chat, txt,
                                        base_id=int(data.get("base_id") or 0),
                                        sent_at=float(data.get("sent_at") or _sent_at))
-                return SendResult(status="unconfirmed", may_have_sent=True,
+                return SendResult(client_msg_id=req.client_msg_id, status="unconfirmed", may_have_sent=True,
                                   code=E_UNCONFIRMED, why=_why)
             self.log.warning("[%s] bridge 说 %s（可能已发，不重投）：%s",
                              chat, status or "?", data.get("why") or "")
-            return SendResult(status="maybe_sent", may_have_sent=True,
+            return SendResult(client_msg_id=req.client_msg_id, status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT, why=_why)
         if data.get("ok"):
-            return SendResult(status="sent", may_have_sent=True,
+            return SendResult(client_msg_id=req.client_msg_id, status="sent", may_have_sent=True,
                               platform_id=str(data.get("msg_id") or ""),
                               why=str(data.get("why") or ""))
         self.log.warning("[%s] bridge 说没发出去：%s", chat, data.get("why") or data)
@@ -337,7 +407,7 @@ class LinuxChannel:
             _code = E_OFFLINE
         else:
             _code = E_NOT_SENT
-        return SendResult(status="not_sent", may_have_sent=False,
+        return SendResult(client_msg_id=req.client_msg_id, status="not_sent", may_have_sent=False,
                           code=_code, why=_why)
 
     def send(self, req: SendRequest) -> SendResult:
@@ -345,7 +415,8 @@ class LinuxChannel:
         try:
             res = self._send_once(req)
         except Exception as e:      # noqa: BLE001
-            res = SendResult(status="maybe_sent", may_have_sent=True,
+            res = SendResult(client_msg_id=req.client_msg_id,
+                             status="maybe_sent", may_have_sent=True,
                              code=E_MAYBE_SENT,
                              why="%s: %s" % (type(e).__name__, e))
         self.last_result = res
@@ -353,7 +424,8 @@ class LinuxChannel:
         return res
 
     @staticmethod
-    def _verify_match(rows, base_id: int, sent_at: float, txt: str) -> bool:
+    def _verify_match(rows, base_id: int, sent_at: float, txt: str,
+                      kind: str = "text") -> bool:
         """只认发送基线之后、发送时间之后的消息，不靠历史同文猜。"""
         want = (txt or "").strip()
         for m in rows or []:
@@ -373,13 +445,16 @@ class LinuxChannel:
                 at = 0.0
             if at and at < float(sent_at) - 2.0:
                 continue
-            if want and str(m.get("text") or "").strip() != want:
+            if kind != "text":
+                if str(m.get("kind") or "") != kind:
+                    continue
+            elif want and str(m.get("text") or "").strip() != want:
                 continue
             return True
         return False
 
     def _start_verify(self, chat: str, txt: str, *, base_id: int = 0,
-                      sent_at: float | None = None) -> None:
+                      sent_at: float | None = None, kind: str = "text") -> None:
         """unconfirmed 后过 `verify_delay` 秒查库：按发送基线之后的消息确认。
 
         只做判定（`verify_status`），不重投；调用方根据它决定是否推进游标
@@ -401,7 +476,7 @@ class LinuxChannel:
                                                 else self.verify_gap)))
                     rows = self.messages(chat, 80,
                                          base_id if base_id else None)
-                    if self._verify_match(rows, base_id, sent_at, txt):
+                    if self._verify_match(rows, base_id, sent_at, txt, kind):
                         found = True
                         break
                 if not found:
@@ -427,7 +502,8 @@ class LinuxChannel:
         for m in rows or []:
             if not isinstance(m, dict):
                 continue
-            out.append(Event(chat_id=chat_id, kind="text",
+            out.append(Event(chat_id=chat_id,
+                             kind=str(m.get("kind") or "text"),
                              text=str(m.get("text") or ""),
                              sender_id=str(m.get("sender_id") or ""),
                              at=float(m.get("time") or 0.0),

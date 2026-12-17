@@ -58,6 +58,27 @@ class BridgeHttpTests(unittest.TestCase):
         code, _ = self._get("/messages?chat=other")
         self.assertEqual(code, 401)
 
+    def test_messages_rejects_invalid_limit_and_since(self):
+        for q in ("limit=0", "limit=999", "since_id=-1", "limit=bad"):
+            code, body = self._get("/messages?chat=other&" + q, "test-token")
+            self.assertEqual(code, 400, (q, body))
+            self.assertFalse(body.get("ok"))
+
+    def test_db_failure_ocr_fallback_keeps_rows(self):
+        rows = [{"id": -2, "time": 1.0, "side": "them", "text": "old",
+                 "source": "ocr"},
+                {"id": -1, "time": 1.0, "side": "them", "text": "new",
+                 "source": "ocr"}]
+        with patch.object(bridge, "linux_db", _FakeDB()),                 patch.object(bridge, "chat_open", return_value=True),                 patch.object(bridge, "messages", return_value=rows):
+            code, body = self._get("/messages?chat=other&limit=1&since_id=5",
+                                   "test-token")
+        self.assertEqual(code, 200)
+        self.assertEqual(body.get("source"), "ocr")
+        self.assertEqual(len(body.get("messages") or []), 1)
+        self.assertEqual(body["messages"][0]["id"], -1)
+        self.assertTrue(body.get("since_id_ignored"))
+
+
     def test_db_failure_does_not_return_other_chat_ocr(self):
         with patch.object(bridge, "linux_db", _FakeDB()), \
                 patch.object(bridge, "chat_open", return_value=False):

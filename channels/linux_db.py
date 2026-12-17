@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Linux 微信解密库读取（WSL 侧，4.1.13.29 已验证）。"""
 from __future__ import annotations
-import base64, glob, hashlib, json, logging, os, re, shutil, sqlite3, subprocess, sys, time
+import base64, glob, hashlib, json, logging, os, re, shutil, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -325,6 +325,10 @@ def _image_key() -> tuple[bytes, int] | None:
     """从 kvcomm seed 派生图片 key；缓存。"""
     try:
         raw = json.load(open(IMAGE_KEY_CACHE, encoding="utf-8"))
+        try:
+            os.chmod(IMAGE_KEY_CACHE, 0o600)
+        except OSError:
+            pass
         key = str(raw["key"])
         # 缓存里是 16 位 ASCII key（md5 前 16 字符），不是 16 进制串
         return key.encode("ascii"), int(raw["xor"])
@@ -616,13 +620,23 @@ def _sticker_media(r, name: str) -> dict | None:
         ext = ".bin"
     fid = "%s:%s" % (_wxid(), r.get("local_id"))
     fname = "表情_%s%s" % (r.get("local_id"), ext)
-    tmp = Path("/tmp") / ("wx_sticker_" + str(r.get("local_id")) + ext)
+    tmp = None
     try:
+        fd, tmp_name = tempfile.mkstemp(prefix="wx_sticker_", suffix=ext)
+        os.close(fd)
+        tmp = Path(tmp_name)
+        os.chmod(tmp, 0o600)
         tmp.write_bytes(data)
         entry = _register_file(fid, fname, str(tmp), len(data), name,
                                r.get("create_time") or 0)
     except OSError:
         entry = None
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     if entry:
         out.update({"file_id": fid, "file_name": fname, "file_path": entry.get("path") or "",
                     "sticker_animated": ext in (".wxgf", ".gif")})
@@ -768,25 +782,47 @@ def messages(name: str = DEFAULT_CHAT, limit: int = 20, since_id: int = 0) -> li
                     _ext = ".jpg" if _img[:3] == _JPEG else ".png"
                     _name = "图片_%s%s" % (r["local_id"], _ext)
                     _fid = "%s:%s" % (username, r["local_id"])
-                    _tmp = Path("/tmp") / ("wx_img_" + str(r["local_id"]) + _ext)
-                    _tmp.write_bytes(_img)
-                    if _register_file(_fid, _name, str(_tmp), len(_img), name,
-                                      r.get("create_time") or 0):
-                        _native["text"] = "[图片]（id=%s）" % _fid
-                        _native["file_id"] = _fid
-                        _native["file_name"] = _name
+                    _tmp = None
+                    try:
+                        fd, _tmp_name = tempfile.mkstemp(prefix="wx_img_", suffix=_ext)
+                        os.close(fd)
+                        _tmp = Path(_tmp_name)
+                        os.chmod(_tmp, 0o600)
+                        _tmp.write_bytes(_img)
+                        if _register_file(_fid, _name, str(_tmp), len(_img), name,
+                                          r.get("create_time") or 0):
+                            _native["text"] = "[图片]（id=%s）" % _fid
+                            _native["file_id"] = _fid
+                            _native["file_name"] = _name
+                    finally:
+                        if _tmp is not None:
+                            try:
+                                _tmp.unlink()
+                            except OSError:
+                                pass
             elif _native["kind"] == "voice" and r.get("real_sender_id") != 4:
                 _raw = _voice_data(username, r.get("server_id") or 0)
                 if _raw:
                     _fid = "%s:%s" % (username, r["local_id"])
                     _name = "语音_%s.silk" % r["local_id"]
-                    _tmp = Path("/tmp") / ("wx_voice_" + str(r["local_id"]) + ".silk")
-                    _tmp.write_bytes(_raw)
-                    if _register_file(_fid, _name, str(_tmp), len(_raw), name,
-                                      r.get("create_time") or 0):
-                        _native["text"] = "[语音]（id=%s）" % _fid
-                        _native["file_id"] = _fid
-                        _native["file_name"] = _name
+                    _tmp = None
+                    try:
+                        fd, _tmp_name = tempfile.mkstemp(prefix="wx_voice_", suffix=".silk")
+                        os.close(fd)
+                        _tmp = Path(_tmp_name)
+                        os.chmod(_tmp, 0o600)
+                        _tmp.write_bytes(_raw)
+                        if _register_file(_fid, _name, str(_tmp), len(_raw), name,
+                                          r.get("create_time") or 0):
+                            _native["text"] = "[语音]（id=%s）" % _fid
+                            _native["file_id"] = _fid
+                            _native["file_name"] = _name
+                    finally:
+                        if _tmp is not None:
+                            try:
+                                _tmp.unlink()
+                            except OSError:
+                                pass
         elif info:
             fid = "%s:%s" % (username, r["local_id"])
             if r.get("real_sender_id") != 4:

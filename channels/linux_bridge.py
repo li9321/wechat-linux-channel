@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 
 LOG = logging.getLogger("wechat-linux-channel")
-import array, contextlib, json, math, os, re, secrets, subprocess, threading, sys, time, wave
+import array, atexit, contextlib, functools, json, math, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, wave
 try:
     import fcntl
 except ImportError:      # Windows 测试环境没有 fcntl；生产 bridge 在 WSL
@@ -24,8 +24,19 @@ except Exception:
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-DISPLAY = os.environ.get("WECHAT_DISPLAY", ":99")
+DISPLAY = os.environ.get("WLC_DISPLAY") or os.environ.get("WECHAT_DISPLAY", ":99")
 ENV = dict(os.environ, DISPLAY=DISPLAY)
+#: 所有截图/裁剪/试音临时文件都在 0700 私有目录，进程退出自动清掉。
+_TMP_DIR = tempfile.mkdtemp(prefix="wx-bridge-")
+try:
+    os.chmod(_TMP_DIR, 0o700)
+except OSError:
+    pass
+atexit.register(shutil.rmtree, _TMP_DIR, ignore_errors=True)
+
+
+def _tmp(name: str) -> str:
+    return os.path.join(_TMP_DIR, name)
 #: 默认只绑回环；要在别的机器访问必须显式 WLC_BRIDGE_HOST=0.0.0.0 并自负防火墙。
 HOST = os.environ.get("WLC_BRIDGE_HOST", "127.0.0.1")
 #: 写接口 token；不设 env 时自动落盘一个，客户端从同一文件读。
@@ -42,6 +53,10 @@ def _load_token() -> str:
     try:
         tok = open(TOKEN_FILE, encoding="utf-8").read().strip()
         if tok:
+            try:
+                os.chmod(TOKEN_FILE, 0o600)
+            except OSError:
+                pass
             return tok
     except OSError:
         # silent-ok: 第一次启动还没 token 文件，下面生成
@@ -94,8 +109,17 @@ def _persist_voice_sent() -> None:
 VOICE_SENT.update(_load_voice_sent())
 SENT_IDS_FILE = os.path.join(_SHOTS, "sent_ids.json")
 SENT_IDS: dict[str, dict] = {}
-#: 文本发送的幂等检查与发送必须串行，否则两个同 client_msg_id 的请求会同时通过检查。
-TEXT_SEND_LOCK = threading.Lock()
+#: 文本/文件/图片/语音的幂等检查、发送与状态落盘必须串行。
+SEND_IDEM_LOCK = threading.RLock()
+
+
+def _serialized_send(fn):
+    """同一 client_msg_id 的检查 + 发送 + 记录在锁内串行。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with SEND_IDEM_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _load_sent_ids() -> dict:
@@ -116,6 +140,10 @@ def _persist_sent_ids() -> None:
     except OSError:
         # silent-ok: 状态落盘失败只影响跨重启幂等，不阻塞发送
         pass
+
+
+def _idem_key(chat: str, cid: str) -> str:
+    return "%s\x1f%s" % (chat, cid) if cid else ""
 
 
 def _sent_dup(kind: str, cid: str):
@@ -144,6 +172,27 @@ LAST_SEND: dict = {}
 #: 异步发送任务：默认 /send_file /send_image 仍同步，async=1 时走这里。
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
+JOBS_MAX = int(os.environ.get("WLC_JOBS_MAX") or 100)
+JOBS_TTL = float(os.environ.get("WLC_JOBS_TTL") or 3600.0)
+
+
+def _prune_jobs(now: float | None = None) -> None:
+    """清理过期/超量的已完成任务；运行中的任务不淘汰。"""
+    now = time.time() if now is None else float(now)
+    with JOBS_LOCK:
+        for jid, job in list(JOBS.items()):
+            if job.get("status") not in ("done", "failed"):
+                continue
+            finished = float(job.get("finished") or job.get("created") or 0.0)
+            if now - finished > JOBS_TTL:
+                JOBS.pop(jid, None)
+        while len(JOBS) >= JOBS_MAX:
+            done = [(float(j.get("finished") or j.get("created") or 0.0), jid)
+                    for jid, j in JOBS.items()
+                    if j.get("status") in ("done", "failed")]
+            if not done:
+                break
+            JOBS.pop(min(done)[1], None)
 
 
 def _mark_send(to: str, text: str, status: str, why: str = "") -> None:
@@ -176,7 +225,19 @@ INPUT_XY = (WIN[0]+590, WIN[1]+585)
 LOCK = threading.RLock()
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, env=ENV, capture_output=True, text=True, **kw)
+    kw.setdefault("timeout", 20.0)
+    try:
+        return subprocess.run(cmd, env=ENV, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", **kw)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or ""
+        err = e.stderr or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", "replace")
+        LOG.warning("命令超时（%.0fs）：%s", float(kw.get("timeout") or 0), str(cmd[:2])[:80])
+        return subprocess.CompletedProcess(cmd, 124, out, err)
 
 def _window_ids() -> list[str]:
     """找微信窗口：名称/class/中文名三种兜底，别只认 ^Weixin$。
@@ -426,8 +487,8 @@ def message_side(xmin: float, xmax: float, mid: float) -> str:
 
 def messages():
     with LOCK:
-        p="/tmp/wx_bridge_chat.png"; shot(p); crop(p, "/tmp/wx_bridge_chat_crop.png", CHAT, 2)
-        rows=ocr_tsv("/tmp/wx_bridge_chat_crop.png")
+        p=_tmp("chat.png"); shot(p); crop(p, _tmp("chat_crop.png"), CHAT, 2)
+        rows=ocr_tsv(_tmp("chat_crop.png"))
     lines=group_lines(rows)
     # crop 的是 2x 图，OCR 坐标也是 2x；阈值必须同样放大（原来混用会判错长气泡）
     mid=(CHAT[2]-CHAT[0]) * 2
@@ -438,15 +499,21 @@ def messages():
         if g["xmin"] < 90 * 2: continue       # 头像/侧栏残片（2x）
         side="me" if (g["xmin"]+g["xmax"])/2 > mid*0.52 else "them"
         out.append({"side":side,"text":t,"x":g["xmin"],"y":g["y"]})
+    # OCR 没有真实 local_id/time：给当前屏幕快照一组负 id（只在本屏幕内有意义），
+    # 真实时间由本次抓取给出；source 明确标 OCR，避免和 DB 行混成一路。
+    now = time.time()
+    n = len(out)
+    for i, row in enumerate(out):
+        row.update({"id": -(n - i), "time": now, "source": "ocr"})
     return out
 
 def find_chat(name):
     with LOCK:
-        p="/tmp/wx_bridge_list.png"; shot(p); crop(p, "/tmp/wx_bridge_list_crop.png", SESSION, 3)
+        p=_tmp("list.png"); shot(p); crop(p, _tmp("list_crop.png"), SESSION, 3)
         # 列表是浅灰字；直接 OCR 会漏（整行会话名读不出来），先灰度+拉伸
-        run(["convert", "/tmp/wx_bridge_list_crop.png", "-colorspace", "Gray",
-             "-contrast-stretch", "2%x2%", "/tmp/wx_bridge_list_crop2.png"])
-        rows=ocr_tsv("/tmp/wx_bridge_list_crop2.png")
+        run(["convert", _tmp("list_crop.png"), "-colorspace", "Gray",
+             "-contrast-stretch", "2%x2%", _tmp("list_crop2.png")])
+        rows=ocr_tsv(_tmp("list_crop2.png"))
     lines=group_lines(rows)
     aliases={name.lower(), name, "file transfer" if "文件传输" in name else ""}
     if "文件传输" in name: aliases |= {"file transfer", "文件传输助手", "文件传输"}
@@ -551,10 +618,10 @@ def title_ok(title: str, want: str) -> bool:
 def click_search_result(to):
     """搜索浮层里按 OCR 找目标联系人的行并点击（Enter 常常选不中）。"""
     try:
-        p = "/tmp/wx_bridge_search.png"
+        p = _tmp("search.png")
         shot(p)
-        crop(p, "/tmp/wx_bridge_search_crop.png", SESSION, 2)
-        rows = ocr_tsv("/tmp/wx_bridge_search_crop.png")
+        crop(p, _tmp("search_crop.png"), SESSION, 2)
+        rows = ocr_tsv(_tmp("search_crop.png"))
         want = (to or "").replace(" ", "").lower()
         for g in group_lines(rows):
             t = (g.get("text") or "").replace(" ", "").lower()
@@ -574,12 +641,12 @@ def click_search_result(to):
 def chat_open(to):
     """OCR 会话标题，确认真的切过去了（点列表/搜索都可能失败）。"""
     try:
-        p = "/tmp/wx_bridge_title.png"
+        p = _tmp("title.png")
         shot(p)
-        crop(p, "/tmp/wx_bridge_title_crop.png",
+        crop(p, _tmp("title_crop.png"),
              # 只裁标题区：标题在 +25..+60；再往下会扫到第一条消息，右侧会扫到图标。
             (WIN[0] + 290, WIN[1] + 25, WIN[0] + 650, WIN[1] + 62), 3)
-        rows = ocr_tsv("/tmp/wx_bridge_title_crop.png")
+        rows = ocr_tsv(_tmp("title_crop.png"))
         title = "".join(g["text"] for g in group_lines(rows))
         return title_ok(title, to)
     except Exception:                   # noqa: BLE001
@@ -615,16 +682,27 @@ def db_state() -> dict:
         return {"ok": False, "why": "%s: %s" % (type(e).__name__, str(e)[:80])}
 
 
-def locked_state() -> bool:
-    """微信锁屏页不是登录页，但窗口宽高像主窗；用 OCR 看中心文案。"""
+_LOCKED_CACHE = {"at": 0.0, "value": False}
+_LOCKED_TTL = 60.0
+
+
+def locked_state(refresh: bool = True) -> bool:
+    """微信锁屏页不是登录页，但窗口宽高像主窗；用 OCR 看中心文案。
+
+    health() 传入 refresh=False，只读缓存，避免轮询截图/OCR 和发送抢窗口。
+    """
+    if not refresh and time.time() - float(_LOCKED_CACHE["at"]) < _LOCKED_TTL:
+        return bool(_LOCKED_CACHE["value"])
     try:
-        p = "/tmp/wx_bridge_lock.png"
+        p = _tmp("lock.png")
         shot(p)
-        crop(p, "/tmp/wx_bridge_lock_crop.png",
+        crop(p, _tmp("lock_crop.png"),
              (WIN[0] + 150, WIN[1] + 240, WIN[0] + WIN[2] - 150, WIN[1] + 470), 2)
-        text = " ".join(g.get("text") or "" for g in group_lines(ocr_tsv("/tmp/wx_bridge_lock_crop.png")))
+        text = " ".join(g.get("text") or "" for g in group_lines(ocr_tsv(_tmp("lock_crop.png"))))
         t = text.lower().replace(" ", "")
-        return any(x in t for x in ("locked", "unlock", "解锁"))
+        value = any(x in t for x in ("locked", "unlock", "解锁"))
+        _LOCKED_CACHE.update(at=time.time(), value=value)
+        return value
     except Exception:  # noqa: BLE001
         # silent-ok: 截图/OCR 失败按未锁处理；发送前还会再验证
         return False
@@ -643,8 +721,9 @@ def health() -> dict:
     # db 每次 /health 都读一小条；解密有 mtime 缓存，正常 <100ms。
     return {"ok": True, "display": DISPLAY, "window": w,
             "login_required": w.get("state") != "main",
-            "locked": locked_state(),
-            "db": db_state(), "keys": _key_health(), "last_send": dict(LAST_SEND)}
+            "locked": locked_state(refresh=False),
+            "db": db_state(), "keys": _key_health(),
+            "last_send": {k: v for k, v in LAST_SEND.items() if k != "to"}}
 
 
 def _find_atspi_button(label: str):
@@ -711,8 +790,12 @@ def _file_echo(chat: str, base_id: int, wait: float = 10.0) -> bool:
 
 
 def _job_start(kind: str, fn, *args) -> dict:
+    _prune_jobs()
     jid = secrets.token_hex(8)
     with JOBS_LOCK:
+        if len(JOBS) >= JOBS_MAX:
+            return {"ok": False, "status": "rejected",
+                    "err": "too_many_jobs"}
         JOBS[jid] = {"id": jid, "kind": kind, "status": "queued",
                      "created": round(time.time(), 3), "result": None}
     def _worker():
@@ -731,6 +814,7 @@ def _job_start(kind: str, fn, *args) -> dict:
     return {"ok": True, "status": "accepted", "job_id": jid}
 
 
+@_serialized_send
 def send_file(to, path, client_msg_id: str = ""):
     """发文件：AT-SPI 切会话 → 剪贴板 text/uri-list → 粘贴 → AT-SPI 找 Send。
 
@@ -742,7 +826,8 @@ def send_file(to, path, client_msg_id: str = ""):
         return {"ok": False, "status": "not_sent", "may_have_sent": False,
                 "why": "file_not_found", "path": path}
     _cid = str(client_msg_id or "").strip()
-    _old = _sent_dup("file", _cid)
+    _key = _idem_key(to, _cid)
+    _old = _sent_dup("file", _key)
     if _old:
         return _old
     ui_to = to
@@ -790,8 +875,8 @@ def send_file(to, path, client_msg_id: str = ""):
     _why = "db_confirmed" if _confirmed else "file_uri_sent"
     _mark_send(ui_to, "", _status, _why)
     _res = {"ok": True, "status": _status, "may_have_sent": True, "why": _why,
-            "input_clear": _clear}
-    _sent_remember("file", _cid, _res)
+            "input_clear": _clear, "base_id": int(_base_id)}
+    _sent_remember("file", _key, _res)
     return _res
 
 
@@ -930,31 +1015,30 @@ def send(to, text, client_msg_id: str = ""):
     _cid = str(client_msg_id or "").strip()
 
     def _one():
-        _old = _sent_dup("text", _cid)
+        _key = _idem_key(to, _cid)
+        _old = _sent_dup("text", _key)
         if _old:
             return _old
         # 在最外层抓一次剪贴板：open_chat/OCR/输入前都不该被 _paste 的内部时序影响。
         with _clip_guard():
             res = _send_impl(to, text, _cid)
         if _cid and (res.get("ok") or res.get("may_have_sent")):
-            _sent_remember("text", _cid, res)
+            _sent_remember("text", _key, res)
         return res
 
-    if _cid:
-        with TEXT_SEND_LOCK:
-            return _one()
-    return _one()
+    with SEND_IDEM_LOCK:
+        return _one()
 
 
 def _input_clear(want: str = "") -> bool | None:
     """发送后自检：输入区是否真的清空；OCR 不可用返回 None。"""
     try:
-        p = "/tmp/wx_input_after.png"
+        p = _tmp("input_after.png")
         shot(p)
-        crop(p, "/tmp/wx_input_after_crop.png",
+        crop(p, _tmp("input_after_crop.png"),
              (WIN[0] + 320, WIN[1] + 560, WIN[0] + 900, WIN[1] + 666), 2)
         got = " ".join(g.get("text") or "" for g in group_lines(
-            ocr_tsv("/tmp/wx_input_after_crop.png")))
+            ocr_tsv(_tmp("input_after_crop.png"))))
         if not got.strip():
             return True
         norm = "".join(ch for ch in got if not ch.isspace())
@@ -976,7 +1060,7 @@ def _source_outputs() -> set[str]:
 
 def _audio_probe() -> bool:
     """向 RDPSink 播 0.2s 440Hz 小音；验证播放通路，不录音。"""
-    p = "/tmp/wx_audio_probe.wav"
+    p = _tmp("audio_probe.wav")
     try:
         n = 3200
         pcm = array.array("h", [int(3000 * math.sin(2 * math.pi * 440 * i / 16000))
@@ -1080,6 +1164,7 @@ def _image_echo(chat: str, base_id: int, wait: float = 10.0) -> bool:
     return False
 
 
+@_serialized_send
 def send_image(to: str, path: str, client_msg_id: str = ""):
     """发原生图片：剪贴板 image/png → 粘贴 → 点附件 Send。"""
     path = _wsl_path(path)
@@ -1094,9 +1179,41 @@ def send_image(to: str, path: str, client_msg_id: str = ""):
         return {"ok": False, "status": "not_sent", "may_have_sent": False,
                 "why": "image_too_large"}
     _cid = str(client_msg_id or "").strip()
-    _old = _sent_dup("image", _cid)
+    _key = _idem_key(to, _cid)
+    _old = _sent_dup("image", _key)
     if _old:
         return _old
+    try:
+        with _png_for_clip(path) as clip_path:
+            return _send_image_ui(to, path, clip_path, _cid)
+    except RuntimeError as e:
+        if "image_convert_failed" in str(e):
+            return {"ok": False, "status": "not_sent", "may_have_sent": False,
+                    "why": "image_convert_failed"}
+        raise
+
+
+@contextlib.contextmanager
+def _png_for_clip(path: str):
+    if path.lower().endswith(".png"):
+        yield path
+        return
+    tmpdir = tempfile.mkdtemp(prefix="wx-image-")
+    out = os.path.join(tmpdir, "image.png")
+    try:
+        try:
+            r = run(["convert", path, out], timeout=20)
+        except Exception as e:      # noqa: BLE001
+            raise RuntimeError("image_convert_failed") from e
+        if r.returncode != 0 or not os.path.isfile(out):
+            raise RuntimeError("image_convert_failed")
+        os.chmod(out, 0o600)
+        yield out
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _send_image_ui(to, path, clip_path, cid):
     ui_to = to
     if linux_db is not None:
         try:
@@ -1112,7 +1229,7 @@ def send_image(to: str, path: str, client_msg_id: str = ""):
                 return {"ok": False, "status": "not_sent", "may_have_sent": False,
                         "why": "chat_not_open"}
             subprocess.run(["xclip", "-selection", "clipboard", "-loops", "1", "-t", "image/png",
-                            "-i", path], env=ENV, check=False, timeout=5)
+                            "-i", clip_path], env=ENV, check=False, timeout=5)
             _ix, _iy = _ratio_point((590 / 916.0, 585 / 666.0))
             run(["xdotool", "mousemove", str(_ix), str(_iy), "click", "1"])
             time.sleep(0.2)
@@ -1134,8 +1251,8 @@ def send_image(to: str, path: str, client_msg_id: str = ""):
     _why = "db_confirmed" if _confirmed else "image_paste_sent"
     _mark_send(ui_to, "[image] %s" % os.path.basename(path), _status, _why)
     _res = {"ok": True, "status": _status, "may_have_sent": True, "why": _why,
-            "input_clear": _clear}
-    _sent_remember("image", _cid, _res)
+            "input_clear": _clear, "base_id": int(_base_id)}
+    _sent_remember("image", _idem_key(to, cid), _res)
     return _res
 
 
@@ -1190,8 +1307,9 @@ def _send_voice_once(to: str, path: str, client_msg_id: str = "", confirm: bool 
         return {"ok": False, "status": "not_sent", "may_have_sent": False,
                 "why": "duration_out_of_range"}
     _cid = str(client_msg_id or "").strip()
+    _key = _idem_key(to, _cid)
     if _cid:
-        _old = VOICE_SENT.get(_cid)
+        _old = VOICE_SENT.get(_key)
         if _old and time.time() - float(_old.get("at") or 0) < 600:
             return dict(_old, duplicate=True, why=_old.get("why") or "already_sent")
     ui_to = to
@@ -1249,9 +1367,10 @@ def _send_voice_once(to: str, path: str, client_msg_id: str = "", confirm: bool 
     _mark_send(ui_to, "[voice] %s" % os.path.basename(path),
                _status, _why)
     _res = {"ok": True, "status": _status, "may_have_sent": True,
-            "why": _why, "recording_stopped": bool(stopped)}
+            "why": _why, "recording_stopped": bool(stopped),
+            "base_id": int(_base_id)}
     if _cid:
-        VOICE_SENT[_cid] = dict(_res, at=time.time(), to=ui_to)
+        VOICE_SENT[_key] = dict(_res, at=time.time(), to=ui_to)
         # 只留最近 100 条，避免无限长
         for k in sorted(VOICE_SENT, key=lambda x: VOICE_SENT[x].get("at", 0))[:-100]:
             VOICE_SENT.pop(k, None)
@@ -1259,28 +1378,39 @@ def _send_voice_once(to: str, path: str, client_msg_id: str = "", confirm: bool 
     return _res
 
 
-def _split_wav(path: str, max_seconds: float = 50.0) -> list[str]:
-    """按 PCM 采样切成 <=max_seconds 的临时 WAV；返回路径，调用方负责删除。"""
+def _split_wav(path: str, max_seconds: float = 50.0) -> tuple[str, list[str]]:
+    """按 PCM 采样切成 <=max_seconds 的 WAV；返回（唯一目录, 路径列表），调用方删除目录。"""
     import wave
+    tmpdir = tempfile.mkdtemp(prefix="wx-voice-")
+    try:
+        os.chmod(tmpdir, 0o700)
+    except OSError:
+        pass
     outs: list[str] = []
-    with wave.open(path, "rb") as r:
-        params = r.getparams()
-        rate = r.getframerate() or 1
-        step = max(1, int(rate * max_seconds))
-        i = 0
-        while True:
-            frames = r.readframes(step)
-            if not frames:
-                break
-            out = "/tmp/wx_voice_part_%d.wav" % i
-            with wave.open(out, "wb") as w:
-                w.setparams(params)
-                w.writeframes(frames)
-            outs.append(out)
-            i += 1
-    return outs
+    try:
+        with wave.open(path, "rb") as r:
+            params = r.getparams()
+            rate = r.getframerate() or 1
+            step = max(1, int(rate * max_seconds))
+            i = 0
+            while True:
+                frames = r.readframes(step)
+                if not frames:
+                    break
+                out = os.path.join(tmpdir, "part_%d.wav" % i)
+                with wave.open(out, "wb") as w:
+                    w.setparams(params)
+                    w.writeframes(frames)
+                os.chmod(out, 0o600)
+                outs.append(out)
+                i += 1
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+    return tmpdir, outs
 
 
+@_serialized_send
 def send_voice(to: str, path: str, client_msg_id: str = ""):
     """发原生语音；>60s 自动按 50s 分片，逐条发。"""
     path = _wsl_path(path)
@@ -1298,8 +1428,9 @@ def send_voice(to: str, path: str, client_msg_id: str = ""):
         return {"ok": False, "status": "not_sent", "may_have_sent": False,
                 "why": "bad_wav"}
     cid = str(client_msg_id or "").strip()
+    key = _idem_key(to, cid)
     if cid:
-        old = VOICE_SENT.get(cid)
+        old = VOICE_SENT.get(key)
         if old and time.time() - float(old.get("at") or 0) < 600:
             return dict(old, duplicate=True, why=old.get("why") or "already_sent")
     if dur <= 60:
@@ -1309,12 +1440,12 @@ def send_voice(to: str, path: str, client_msg_id: str = ""):
                 "why": "duration_too_long"}
     if cid:
         # 先落盘 in_progress；bridge 中途崩掉后同键不会再整段重发。
-        VOICE_SENT[cid] = {"ok": False, "status": "maybe_sent",
+        VOICE_SENT[key] = {"ok": False, "status": "maybe_sent",
                            "may_have_sent": True, "why": "voice_in_progress",
                            "at": time.time(), "to": to}
         _persist_voice_sent()
     base = _voice_base_id(to)
-    parts = _split_wav(path, 50.0)
+    parts_dir, parts = _split_wav(path, 50.0)
     sent = 0
     try:
         for i, part in enumerate(parts):
@@ -1323,7 +1454,7 @@ def send_voice(to: str, path: str, client_msg_id: str = ""):
                 sent += 1
             else:
                 if cid:
-                    VOICE_SENT[cid].update({"status": "maybe_sent" if sent else "not_sent",
+                    VOICE_SENT[key].update({"status": "maybe_sent" if sent else "not_sent",
                                             "may_have_sent": bool(sent),
                                             "why": str(r.get("why") or "part_failed"),
                                             "at": time.time()})
@@ -1332,21 +1463,27 @@ def send_voice(to: str, path: str, client_msg_id: str = ""):
                         "may_have_sent": bool(sent), "bad_part": i + 1,
                         "why": str(r.get("why") or "part_failed")}
     finally:
-        for part in parts:
-            try:
-                os.unlink(part)
-            except OSError:
-                # silent-ok: 临时分片删不掉不影响已发送结果
-                pass
+        shutil.rmtree(parts_dir, ignore_errors=True)
     confirmed = _voice_echo(to, base, wait=10.0)
     out = {"ok": True, "status": "sent" if confirmed else "unconfirmed",
            "may_have_sent": True,
            "why": "db_confirmed" if confirmed else "long_voice_split",
-           "segments": len(parts)}
+           "segments": len(parts), "base_id": int(base)}
     if cid:
-        VOICE_SENT[cid] = dict(out, at=time.time(), to=to)
+        VOICE_SENT[key] = dict(out, at=time.time(), to=to)
         _persist_voice_sent()
     return out
+
+
+def _int_query(q, name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = (q.get(name) or [str(default)])[0]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("invalid %s" % name)
+    if value < minimum or value > maximum:
+        raise ValueError("invalid %s" % name)
+    return value
 
 
 class H(BaseHTTPRequestHandler):
@@ -1378,31 +1515,42 @@ class H(BaseHTTPRequestHandler):
             elif u.path=="/selftest":
                 self._j(selftest(deep=(q.get("deep") or ["0"])[0].lower() in ("1", "true", "yes")))
             elif u.path=="/job":
+                _prune_jobs()
                 jid=(q.get("id") or [""])[0]
                 with JOBS_LOCK:
                     self._j({"ok": True, "job": JOBS.get(jid)})
             elif u.path=="/health": self._j(health())
             elif u.path=="/messages":
                 chat=(q.get("chat") or [os.environ.get("WLC_DEFAULT_CHAT", "ChatName")])[0]
-                since_id=int((q.get("since_id") or ["0"])[0] or 0)
+                try:
+                    limit = _int_query(q, "limit", 50, 1, 200)
+                    since_id = _int_query(q, "since_id", 0, 0, 10 ** 12)
+                except ValueError as e:
+                    self._j({"ok": False, "source": "db",
+                             "err": str(e)}, 400)
+                    return
                 if linux_db is None:
                     self._j({"ok": False, "source": "db",
                              "err": "db_unavailable"}, 503)
                     return
                 try:
                     self._j({"ok": True, "source": "db",
-                             "messages": linux_db.messages(
-                                 chat, int((q.get("limit") or ["50"])[0]),
-                                 since_id)})
+                             "messages": linux_db.messages(chat, limit, since_id)})
                     return
                 except Exception as e:
                     LOG.warning("db 读失败：%s", e)
-                # OCR 只覆盖当前屏幕；先确认当前会话正是请求的 chat，否则宁可不返回。
+                # OCR 回退：先确认当前会话就是请求的 chat，再返回当前屏幕快照。
+                # OCR 行用负的合成 id（仅当前屏幕有效）；since_id 是 DB 游标，不能用于
+                # OCR，响应显式标 since_id_ignored，客户端不会把它当成 DB 游标过滤。
                 try:
                     if chat_open(chat):
+                        rows = messages()
+                        if limit:
+                            rows = rows[-limit:]
                         self._j({"ok": True, "source": "ocr",
-                                 "messages": messages(),
-                                 "warning": "db_read_failed"})
+                                 "messages": rows,
+                                 "warning": "db_read_failed",
+                                 "since_id_ignored": bool(since_id)})
                         return
                 except Exception as e:  # noqa: BLE001
                     LOG.warning("OCR 回退确认会话失败：%s", e)

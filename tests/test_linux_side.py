@@ -21,6 +21,7 @@ from channels.linux_side import LinuxChannel  # noqa: E402
 class _FakeHandler(BaseHTTPRequestHandler):
     calls: list[tuple[str, dict]] = []
     media_status = "not_sent"
+    media_ok = False
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -30,8 +31,9 @@ class _FakeHandler(BaseHTTPRequestHandler):
             body = {"ok": True, "status": "sent", "may_have_sent": True,
                     "why": "db_confirmed", "base_id": 10}
         elif u.path in ("/send_file", "/send_image", "/send_voice"):
-            body = {"ok": False, "status": type(self).media_status,
-                    "may_have_sent": False, "why": "fake_failure"}
+            body = {"ok": type(self).media_ok, "status": type(self).media_status,
+                    "may_have_sent": type(self).media_ok, "why": "fake_failure",
+                    "base_id": 7}
         else:
             body = {"ok": False, "err": "not_found"}
         raw = json.dumps(body).encode("utf-8")
@@ -62,6 +64,7 @@ class LinuxSideTests(unittest.TestCase):
     def setUp(self):
         _FakeHandler.calls = []
         _FakeHandler.media_status = "not_sent"
+        _FakeHandler.media_ok = False
 
     def test_text_send_passes_client_msg_id(self):
         ch = LinuxChannel(base=self.base)
@@ -89,6 +92,70 @@ class LinuxSideTests(unittest.TestCase):
         ch = LinuxChannel(base=self.base)
         ch.last_status = "maybe_sent"
         self.assertEqual(ch.health()["state"], "degraded")
+
+    def test_read_error_is_not_silent_and_ocr_rows_are_kept(self):
+        ch = LinuxChannel(base=self.base)
+        ch._call = lambda *_a, **_k: (_ for _ in ()).throw(OSError("bridge down"))
+        self.assertEqual(ch.messages("chat"), [])
+        self.assertIn("bridge down", ch.last_read_error)
+
+        ch = LinuxChannel(base=self.base)
+        ch._call = lambda *_a, **_k: {
+            "ok": True, "source": "ocr",
+            "messages": [{"id": -2, "time": 1.0, "side": "them", "text": "a"},
+                         {"id": -1, "time": 1.0, "side": "them", "text": "b"}]}
+        rows = ch.messages("chat", limit=10, since_id=5)
+        self.assertEqual([r["id"] for r in rows], [-2, -1])
+        self.assertTrue(all(r["source"] == "ocr" for r in rows))
+        self.assertEqual(ch.last_source, "ocr")
+        self.assertIn("since_id", ch.last_read_error)
+
+    def test_media_unconfirmed_starts_kind_verify(self):
+        from unittest.mock import MagicMock
+        _FakeHandler.media_status = "unconfirmed"
+        _FakeHandler.media_ok = True
+        ch = LinuxChannel(base=self.base)
+        ch._start_verify = MagicMock()
+        res = ch.send_file("chat", "/tmp/a.txt")
+        self.assertEqual(res.status, "unconfirmed")
+        ch._start_verify.assert_called_once()
+        kw = ch._start_verify.call_args.kwargs
+        self.assertEqual(kw.get("kind"), "file")
+        self.assertEqual(kw.get("base_id"), 7)
+
+
+    def test_direct_media_send_returns_client_msg_id(self):
+        ch = LinuxChannel(base=self.base)
+        res = ch.send_image("chat", "/tmp/a.png")
+        self.assertTrue(res.client_msg_id)
+        self.assertEqual(_FakeHandler.calls[-1][1].get("client_msg_id"),
+                         [res.client_msg_id])
+
+    def test_poll_and_multi_part(self):
+        ch = LinuxChannel(base=self.base)
+        ch.last_result = None
+        from channels.contract import Part, SendRequest
+        ch._call = lambda *_a, **_k: {"ok": True, "source": "db",
+                                      "messages": [{"id": 1, "time": 1.0,
+                                                    "side": "them", "text": "[图片]",
+                                                    "kind": "image"}]}
+        events = ch.poll("chat")
+        self.assertEqual(events[0].kind, "image")
+        req = SendRequest(chat_id="chat", parts=(Part(type="text", text="a"),
+                                                Part(type="text", text="b")))
+        res = ch.send(req)
+        self.assertEqual(res.status, "not_sent")
+        self.assertEqual(res.why, "multi_part_unsupported")
+
+
+    def test_media_verify_matches_kind_and_baseline(self):
+        ch = LinuxChannel(base=self.base)
+        rows = [{"id": 11, "time": 200.0, "side": "me", "kind": "image",
+                 "text": "[图片]"}]
+        self.assertTrue(ch._verify_match(rows, 10, 190.0, "", kind="image"))
+        self.assertFalse(ch._verify_match(rows, 10, 190.0, "", kind="file"))
+        self.assertFalse(ch._verify_match(rows, 12, 190.0, "", kind="image"))
+
 
     def test_verify_match_requires_post_send_id_and_time(self):
         old = {"id": 5, "time": 100.0, "side": "me", "text": "hi"}

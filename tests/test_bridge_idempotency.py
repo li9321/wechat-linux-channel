@@ -43,7 +43,7 @@ class BridgeIdempotencyTests(unittest.TestCase):
         self.assertEqual(first["status"], "sent")
         self.assertTrue(second.get("duplicate"))
         self.assertEqual(len(calls), 1)
-        self.assertEqual(bridge.SENT_IDS["text"]["cid-1"]["why"], "db_confirmed")
+        self.assertEqual(bridge.SENT_IDS["text"][bridge._idem_key("chat", "cid-1")]["why"], "db_confirmed")
 
     def test_different_ids_allow_same_text(self):
         calls = []
@@ -59,6 +59,20 @@ class BridgeIdempotencyTests(unittest.TestCase):
             self._run("cid-1", "same")
             self._run("cid-2", "same")
         self.assertEqual(len(calls), 2)
+
+    def test_chat_is_part_of_idempotency_key(self):
+        calls = []
+
+        def fake(to, text, cid=""):
+            calls.append((to, cid))
+            return {"ok": True, "status": "sent", "may_have_sent": True,
+                    "why": "db_confirmed", "base_id": 7}
+
+        with patch.object(bridge, "_send_impl", side_effect=fake),                 patch.object(bridge, "_clip_guard", return_value=nullcontext()),                 patch.object(bridge, "_persist_sent_ids"):
+            bridge.send("chat-a", "same", "shared-cid")
+            bridge.send("chat-b", "same", "shared-cid")
+        self.assertEqual(len(calls), 2, calls)
+
 
     def test_not_sent_is_not_cached(self):
         calls = []

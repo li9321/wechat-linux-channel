@@ -3,3 +3,7 @@ __pycache__/
 _shots/
 *.log
 .env
+.venv/
+.idea/
+.pytest_cache/
+.ruff_cache/

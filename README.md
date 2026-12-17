@@ -38,6 +38,7 @@ channels/linux_bridge.py
 ```
 
 本仓库包含 bridge、只读解密库和 Python 客户端三部分，通过本机 HTTP 交互。
+发送状态、幂等、重试和读取回退的完整语义见 [docs/delivery-semantics.md](docs/delivery-semantics.md)（English）。
 
 ## 目录
 
@@ -55,6 +56,7 @@ tools/
 examples/client.py  最小客户端
 tests/              客户端、幂等与 HTTP 边界回归
 docs/配置说明.md     环境变量说明
+docs/delivery-semantics.md  发送/幂等/读回退语义（English）
 wechat_up_atspi.sh  启动带 AT-SPI 的微信
 ```
 
@@ -260,6 +262,9 @@ X-Bridge-Token: <token>
 unconfirmed / maybe_sent 不重投
 not_sent 可重试
 ```
+
+`failed` 是契约保留的显式不可重试状态；当前 Linux 发送路径正常不会返回它。
+更完整的边界、幂等窗口、异步核实与 OCR 回退语义见 [docs/delivery-semantics.md](docs/delivery-semantics.md)。
 
 ## 媒体处理
 

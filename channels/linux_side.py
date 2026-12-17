@@ -20,6 +20,7 @@ bridge 契约：
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -36,6 +37,18 @@ from channels.contract import (E_LIMIT, E_MAYBE_SENT, E_NOT_SENT,
 #: 默认 bridge 地址；soak/测试可用 WLC_BRIDGE_BASE 指向本地假 bridge（不碰微信/WSL）。
 BRIDGE = os.environ.get("WLC_BRIDGE_BASE") or "http://127.0.0.1:8899"
 DEFAULT_CHAT = os.environ.get("WLC_DEFAULT_CHAT", "ChatName")
+
+
+def _records_result(fn):
+    """直接调用 send_file/send_image/send_voice 时也更新 last_result。"""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        res = fn(self, *args, **kwargs)
+        if isinstance(res, SendResult):
+            self.last_result = res
+            self.last_status = res.status
+        return res
+    return wrapper
 
 
 class LinuxChannel:
@@ -72,6 +85,8 @@ class LinuxChannel:
         #: 微信 DB 有 WAL 延迟，刚发送的消息可能稍后才查得到 → 多试几次
         self.verify_tries = 3
         self.verify_gap = 4.0
+        self._verify_lock = threading.Lock()
+        self._verify_gen = 0
         self.last_result = None
         self.last_status = ""          # bridge 原样状态（unconfirmed / maybe_sent / not_sent）
         self._timeouts = 0             # 连续超时次数（≥3 记一条，提示 bridge 可能挂了）
@@ -158,6 +173,7 @@ class LinuxChannel:
             return []
 
     # ---------------------------------------------------------------- 发
+    @_records_result
     def send_file(self, chat: str, path: str, *, client_msg_id: str = "",
                   timeout: float | None = None) -> SendResult:
         """发本地文件；bridge 用 text/uri-list + Send。返回 unconfirmed 不伪报 sent。"""
@@ -198,6 +214,7 @@ class LinuxChannel:
         """查异步发送任务；任务不存在返回 job:None。"""
         return self._call("/job?id=%s" % quote(job_id), 10.0)
 
+    @_records_result
     def send_image(self, chat: str, path: str, *, client_msg_id: str = "",
                    timeout: float | None = None) -> SendResult:
         """发原生图片；bridge 剪贴板 image/png + 粘贴 + Send。"""
@@ -223,6 +240,7 @@ class LinuxChannel:
                           code=E_NOT_SENT,
                           why=str(data.get("why") or "image_not_sent"))
 
+    @_records_result
     def send_voice(self, chat: str, path: str, *, client_msg_id: str = "",
                    timeout: float | None = None) -> SendResult:
         """发原生语音：bridge 点录音、灌 TTS、回车。返回 unconfirmed 不伪报 sent。"""
@@ -275,30 +293,36 @@ class LinuxChannel:
             # 发送最多等 15 秒：超过就当"可能已发"（不重投），别让发送线程挂太久
             _send_lim = (self.send_timeout if self.send_timeout
                          else min(max(self.timeout, 10.0), 15.0))
-            data = self._call("/send?to=%s&text=%s" % (quote(chat), quote(txt)),
-                              _send_lim)
+            _sent_at = time.time()
+            data = self._call("/send?to=%s&text=%s&client_msg_id=%s" % (
+                quote(chat), quote(txt), quote(req.client_msg_id or "")), _send_lim)
         except Exception as e:      # noqa: BLE001
             self.log.warning("[%s] bridge 发送异常（当作可能已发）：%s", chat, e)
             return SendResult(status="maybe_sent", may_have_sent=True,
                               code=E_MAYBE_SENT, why="%s: %s" % (type(e).__name__, e))
         self.last_status = str(data.get("status") or "")
+        _why = ("already_sent" if data.get("duplicate")
+                else str(data.get("why") or ""))
         if self.last_status == "sent":
             # bridge 的 sent 也带 may_have_sent=True；先判 sent，
             # 否则会被下面的分支当成 maybe_sent，日志写“发送没成功”。
             return SendResult(status="sent", may_have_sent=True,
                               platform_id=str(data.get("msg_id") or ""),
-                              why=str(data.get("why") or ""))
+                              why=_why)
         if data.get("may_have_sent"):
             status = self.last_status
             if status == "unconfirmed":
                 self.log.info("[%s] bridge 说 unconfirmed（回车已注入，**窗口级未确认**；不重投）", chat)
-                self._start_verify(chat, txt)
+                if not data.get("duplicate"):
+                    self._start_verify(chat, txt,
+                                       base_id=int(data.get("base_id") or 0),
+                                       sent_at=float(data.get("sent_at") or _sent_at))
                 return SendResult(status="unconfirmed", may_have_sent=True,
-                                  code=E_UNCONFIRMED, why=str(data.get("why") or ""))
+                                  code=E_UNCONFIRMED, why=_why)
             self.log.warning("[%s] bridge 说 %s（可能已发，不重投）：%s",
                              chat, status or "?", data.get("why") or "")
             return SendResult(status="maybe_sent", may_have_sent=True,
-                              code=E_MAYBE_SENT, why=str(data.get("why") or ""))
+                              code=E_MAYBE_SENT, why=_why)
         if data.get("ok"):
             return SendResult(status="sent", may_have_sent=True,
                               platform_id=str(data.get("msg_id") or ""),
@@ -328,38 +352,70 @@ class LinuxChannel:
         self.last_status = res.status
         return res
 
-    def _start_verify(self, chat: str, txt: str) -> None:
-        """unconfirmed 后过 `verify_delay` 秒查库：这条消息到底在不在。
+    @staticmethod
+    def _verify_match(rows, base_id: int, sent_at: float, txt: str) -> bool:
+        """只认发送基线之后、发送时间之后的消息，不靠历史同文猜。"""
+        want = (txt or "").strip()
+        for m in rows or []:
+            if str(m.get("side") or "") != "me":
+                continue
+            try:
+                mid = int(m.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if base_id and mid <= int(base_id):
+                continue
+            if not base_id and mid <= 0:
+                continue
+            try:
+                at = float(m.get("time") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            if at and at < float(sent_at) - 2.0:
+                continue
+            if want and str(m.get("text") or "").strip() != want:
+                continue
+            return True
+        return False
+
+    def _start_verify(self, chat: str, txt: str, *, base_id: int = 0,
+                      sent_at: float | None = None) -> None:
+        """unconfirmed 后过 `verify_delay` 秒查库：按发送基线之后的消息确认。
 
         只做判定（`verify_status`），不重投；调用方根据它决定是否推进游标
-        （missing 时游标不推进，重启会重放）。
+        （missing 时游标不推进，重启会重放）。多个核实线程用代次隔离，
+        后一次发送不会被前一次线程覆盖。
         """
-        self.verify_pending = True
-        self.verify_status = ""
+        sent_at = float(sent_at if sent_at is not None else time.time())
+        with self._verify_lock:
+            self._verify_gen += 1
+            gen = self._verify_gen
+            self.verify_pending = True
+            self.verify_status = ""
 
         def _work() -> None:
+            found = False
             try:
-                want = (txt or "").strip()[:30]
                 for attempt in range(max(1, int(self.verify_tries))):
                     time.sleep(max(0.05, float(self.verify_delay if attempt == 0
                                                 else self.verify_gap)))
-                    rows = self.messages(chat, 30, None)
-                    for m in rows or []:
-                        if str(m.get("side") or "") != "me":
-                            continue
-                        got = str(m.get("text") or "")
-                        if want and (want in got or got.strip() in (txt or "")):
-                            self.verify_status = "ok"
-                            self.verify_pending = False
-                            return
-                self.verify_status = "missing"
-                self.log.warning("[%s] unconfirmed 且重试%d次库里仍没有这句（可能没真发出去）",
-                                 chat, max(1, int(self.verify_tries)))
+                    rows = self.messages(chat, 80,
+                                         base_id if base_id else None)
+                    if self._verify_match(rows, base_id, sent_at, txt):
+                        found = True
+                        break
+                if not found:
+                    self.log.warning(
+                        "[%s] unconfirmed 且重试%d次库里仍没有这条（按 id/time 核实）",
+                        chat, max(1, int(self.verify_tries)))
             except Exception as e:      # noqa: BLE001
                 # silent-ok: 核实失败不能影响发送结果（只影响游标决定）
                 self.log.debug("unconfirmed 回声核实失败：%s", e)
             finally:
-                self.verify_pending = False
+                with self._verify_lock:
+                    if self._verify_gen == gen:
+                        self.verify_status = "ok" if found else "missing"
+                        self.verify_pending = False
 
         threading.Thread(target=_work, name="bridge-verify", daemon=True).start()
 
@@ -397,6 +453,8 @@ class LinuxChannel:
         """无副作用、非阻塞。`alive != ready`：有 fail 就算 degraded。"""
         _res = self.last_result
         _bad = bool(_res is not None and not _res.ok)
+        if _res is None and self.last_status in ("not_sent", "maybe_sent"):
+            _bad = True
         return {"name": self.name,
                 "state": "degraded" if _bad else "ready",
                 "last_status": self.last_status,

@@ -2,7 +2,6 @@
 """WSL 侧最小微信桥：Xvfb :99 + xdotool + tesseract。
 
 不碰 Windows 前台。HTTP:
-  GET /status
   GET /send?to=<chat>&text=...
   GET /messages
 窗口按 916x666 @ (261,117) 校正；如果窗口挪动，先重启桥。
@@ -95,6 +94,8 @@ def _persist_voice_sent() -> None:
 VOICE_SENT.update(_load_voice_sent())
 SENT_IDS_FILE = os.path.join(_SHOTS, "sent_ids.json")
 SENT_IDS: dict[str, dict] = {}
+#: 文本发送的幂等检查与发送必须串行，否则两个同 client_msg_id 的请求会同时通过检查。
+TEXT_SEND_LOCK = threading.Lock()
 
 
 def _load_sent_ids() -> dict:
@@ -834,7 +835,7 @@ def db_echo(to, text, t0, wait=10.0, base_id=0, allow_equal=False):
     return False
 
 
-def _send_impl(to, text):
+def _send_impl(to, text, client_msg_id: str = ""):
     """先点开会话 → 输入框 → Enter → 查库确认。
 
     失败状态（调用方据此决定是否重试）：
@@ -868,22 +869,6 @@ def _send_impl(to, text):
             base_id = max([int(m.get("id") or 0) for m in _last] + [0])
         except Exception:               # noqa: BLE001
             # silent-ok: 拿不到 base_id 只影响查重严格度，不阻止正常发送
-            pass
-    # 同一条正文在 20 秒内已经在库里：这是发送线程的重试/重复注入，别再发一遍。
-    if linux_db is not None:
-        try:
-            _recent = linux_db.messages(ui_to, 10, None)
-            _want = (text or "").strip()
-            for _m in reversed(_recent or []):
-                if str(_m.get("side") or "") != "me":
-                    continue
-                if (str(_m.get("text") or "").strip() == _want
-                        and time.time() - float(_m.get("time") or 0) <= 20):
-                    _mark_send(ui_to, text, "sent", "already_in_db")
-                    return {"ok": True, "status": "sent", "may_have_sent": True,
-                            "why": "already_in_db", "msg_id": _m.get("id")}
-        except Exception:
-            # silent-ok: 查重失败不能阻止正常发送
             pass
     try:
         normalize()
@@ -928,20 +913,37 @@ def _send_impl(to, text):
     if _confirmed:
         _mark_send(ui_to, text, "sent", "db_confirmed")
         return {"ok": True, "status": "sent", "may_have_sent": True,
-                "why": "db_confirmed", "input_clear": _clear}
+                "why": "db_confirmed", "input_clear": _clear,
+                "base_id": int(base_id)}
     if _clear is False:
         _mark_send(ui_to, text, "not_sent", "input_not_clear")
         return {"ok": False, "status": "not_sent", "may_have_sent": False,
                 "why": "input_not_clear", "input_clear": False}
     _mark_send(ui_to, text, "unconfirmed", "enter_sent_no_db")
     return {"ok": True, "status": "unconfirmed", "may_have_sent": True,
-            "why": "enter_sent_no_db", "input_clear": _clear}
+            "why": "enter_sent_no_db", "input_clear": _clear,
+            "base_id": int(base_id)}
 
 
-def send(to, text):
-    # 在最外层抓一次剪贴板：open_chat/OCR/输入前都不该被 _paste 的内部时序影响。
-    with _clip_guard():
-        return _send_impl(to, text)
+def send(to, text, client_msg_id: str = ""):
+    """Send text; client_msg_id is the idempotency key (10-minute replay window)."""
+    _cid = str(client_msg_id or "").strip()
+
+    def _one():
+        _old = _sent_dup("text", _cid)
+        if _old:
+            return _old
+        # 在最外层抓一次剪贴板：open_chat/OCR/输入前都不该被 _paste 的内部时序影响。
+        with _clip_guard():
+            res = _send_impl(to, text, _cid)
+        if _cid and (res.get("ok") or res.get("may_have_sent")):
+            _sent_remember("text", _cid, res)
+        return res
+
+    if _cid:
+        with TEXT_SEND_LOCK:
+            return _one()
+    return _one()
 
 
 def _input_clear(want: str = "") -> bool | None:
@@ -1364,7 +1366,7 @@ class H(BaseHTTPRequestHandler):
         b=json.dumps(obj,ensure_ascii=False).encode(); self.send_response(code); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         u=urlparse(self.path); q=parse_qs(u.query)
-        if u.path not in ("/health", "/status") and not self._authorized():
+        if u.path != "/health" and not self._authorized():
             self._j({"ok": False, "err": "unauthorized"}, 401)
             return
         try:
@@ -1379,18 +1381,34 @@ class H(BaseHTTPRequestHandler):
                 jid=(q.get("id") or [""])[0]
                 with JOBS_LOCK:
                     self._j({"ok": True, "job": JOBS.get(jid)})
-            elif u.path=="/status": self._j({"ok":True,"display":DISPLAY,"messages":messages()})
             elif u.path=="/health": self._j(health())
             elif u.path=="/messages":
                 chat=(q.get("chat") or [os.environ.get("WLC_DEFAULT_CHAT", "ChatName")])[0]
                 since_id=int((q.get("since_id") or ["0"])[0] or 0)
-                if linux_db is not None:
-                    try: self._j({"ok":True,"source":"db","messages":linux_db.messages(chat, int((q.get("limit") or ["50"])[0]), since_id)}); return
-                    except Exception as e:
-                        # silent-ok: 解密库读失败就退回 OCR 路径（库可能还在写/换版本），
-                        # 报错记一行就够，别让 /messages 整个 500
-                        LOG.warning("db 读失败，退回 OCR：%s", e)
-                self._j({"ok":True,"source":"ocr","messages":messages()})
+                if linux_db is None:
+                    self._j({"ok": False, "source": "db",
+                             "err": "db_unavailable"}, 503)
+                    return
+                try:
+                    self._j({"ok": True, "source": "db",
+                             "messages": linux_db.messages(
+                                 chat, int((q.get("limit") or ["50"])[0]),
+                                 since_id)})
+                    return
+                except Exception as e:
+                    LOG.warning("db 读失败：%s", e)
+                # OCR 只覆盖当前屏幕；先确认当前会话正是请求的 chat，否则宁可不返回。
+                try:
+                    if chat_open(chat):
+                        self._j({"ok": True, "source": "ocr",
+                                 "messages": messages(),
+                                 "warning": "db_read_failed"})
+                        return
+                except Exception as e:  # noqa: BLE001
+                    LOG.warning("OCR 回退确认会话失败：%s", e)
+                self._j({"ok": False, "source": "db",
+                         "err": "db_unavailable; requested chat is not open"},
+                        503)
             elif u.path=="/open":
                 to=(q.get("to") or [""])[0]
                 try:
@@ -1402,7 +1420,8 @@ class H(BaseHTTPRequestHandler):
                 self._j({"ok": bool(ok), "to": to, "method": "atspi"})
             elif u.path=="/send":
                 to=(q.get("to") or [""])[0]; text=(q.get("text") or [""])[0]
-                self._j(send(to,text))
+                cid=(q.get("client_msg_id") or [""])[0]
+                self._j(send(to, text, cid))
             elif u.path=="/send_file":
                 to=(q.get("to") or [""])[0]; path=(q.get("path") or [""])[0]
                 cid=(q.get("client_msg_id") or [""])[0]

@@ -5,6 +5,8 @@ Linux 微信 4.x 的消息通道：**读只读解密库，发送走微信自己�
 运行环境：WSL2 / Ubuntu、Xvfb、AT-SPI2、Linux 微信 4.x。  
 实测环境：微信 `4.1.13.29`、Xvfb `:99`、xdotool、PulseAudio。
 
+Python 3.11+：Python 3.14 使用标准库 `compression.zstd`；3.11–3.13 由 `requirements.txt` 安装 `zstandard` 作为兼容解码层。
+
 ## 功能
 
 | 能力 | 状态 | 说明 |
@@ -16,7 +18,7 @@ Linux 微信 4.x 的消息通道：**读只读解密库，发送走微信自己�
 | 表情包接收 | ✅ | `local_type=47` 的 `<emoji>` XML；解密 emoticon 缓存并落盘，返回文件、md5、微信标题与静/动标识 |
 | 表情包发送 | ❌ | 未实现 |
 | 发送回执 | ✅ | 按消息类型查库确认 |
-| 发送幂等 | ✅ | `client_msg_id`，状态落盘 |
+| 发送幂等 | ✅ | 文本/文件/图片/语音使用 `client_msg_id`；bridge 落盘，10 分钟内同 id 返回上次结果 |
 | 自检 | ✅ | `/selftest`，含音频试播和可选深度录音 |
 | 异步发送 | ✅ | 文件/图片可选 `async=1` + `/job` |
 | 多会话调度 | ❌ | 当前为单会话通道 |
@@ -51,6 +53,7 @@ tools/
   recover_keys.py   请求 bridge 恢复 DB/媒体/图片 key
 
 examples/client.py  最小客户端
+tests/              客户端、幂等与 HTTP 边界回归
 docs/配置说明.md     环境变量说明
 wechat_up_atspi.sh  启动带 AT-SPI 的微信
 ```
@@ -67,7 +70,8 @@ sudo apt install xvfb openbox at-spi2-core xdotool xclip scrot \
 
 - Linux 微信 4.x；
 - `wcdb-key-tool`：提取数据库 key；
-- 本仓库只提取 SILK，不包含语音转文字（ASR）。
+- 本仓库只提取 SILK，不包含语音转文字（ASR）；
+- `zstandard`（Python 3.11–3.13 的兼容解码层；`requirements.txt` 会自动安装）。
 
 Python：
 
@@ -95,10 +99,11 @@ export WLC_VOICE_SINK=RDPSink
 export WLC_WCDB_TOOL=/root/wcdb-key-tool/wcdb_key_tool.py
 export WLC_IMAGE_KEY_CACHE=/tmp/wechat_image_key.json
 export WLC_DB_PLAIN=/tmp/wxdb_plain
+export WLC_KVCOMM_DIR=/root/.xwechat/net/kvcomm
 
 ```
 
-`bridge` 默认只监听 `127.0.0.1:8899`。设置 `WLC_BRIDGE_TOKEN` 可启用写接口 token；不设置时 bridge 会在 `_shots/bridge_token` 生成一个，客户端从同一文件读取。
+`bridge` 默认只监听 `127.0.0.1:8899`。除 `GET /health` 外，所有接口（读取消息、发送、任务、自检、`/open`、`/recover_keys`）都需要 token；设置 `WLC_BRIDGE_TOKEN` 可显式指定，不设置时 bridge 会在 `_shots/bridge_token` 生成一个，客户端从同一文件读取。
 
 完整说明见 [docs/配置说明.md](docs/配置说明.md)。
 
@@ -153,6 +158,14 @@ python -X utf8 tools/selftest.py --deep  # 点一次录音并取消
 }
 ```
 
+## 回归检查
+
+```bash
+python -m compileall -q channels examples tools
+python -m unittest discover -s tests -v
+bash -n wechat_up_atspi.sh
+```
+
 ## Python 客户端
 
 ```python
@@ -179,7 +192,7 @@ print(ch.send_voice("文件传输助手", "/path/to/voice.wav"))
 http://127.0.0.1:8899
 ```
 
-写接口需要 token：
+除 `GET /health` 外，所有接口都需要 token（包括读消息、任务、自检、`/open`、`/recover_keys`）：
 
 ```http
 X-Bridge-Token: <token>
@@ -196,7 +209,7 @@ X-Bridge-Token: <token>
 | `GET /health` | bridge / 窗口 / DB / key 健康 |
 | `GET /selftest?deep=0\|1` | 只读自检；`deep=1` 验证录音入口 |
 | `GET /messages?chat=<name>&limit=30&since_id=0` | 读消息 |
-| `GET /send?to=<chat>&text=<text>` | 发文本 |
+| `GET /send?to=<chat>&text=<text>&client_msg_id=<id>` | 发文本；`client_msg_id` 用于发送幂等 |
 | `GET /send_file?to=<chat>&path=<path>&client_msg_id=<id>` | 发文件 |
 | `GET /send_image?to=<chat>&path=<path>&client_msg_id=<id>` | 发图片 |
 | `GET /send_voice?to=<chat>&path=<path>&client_msg_id=<id>` | 发语音 |
@@ -208,6 +221,8 @@ X-Bridge-Token: <token>
 ```json
 {"ok": true, "status": "accepted", "job_id": "..."}
 ```
+
+`/messages` 正常从数据库读取；数据库读失败时，只有确认当前打开的会话就是请求的 `chat` 才回退 OCR，并返回 `source: "ocr"`；否则返回 503，避免把别的会话内容当成请求会话。
 
 ## 返回状态
 
@@ -295,4 +310,6 @@ message/media_*.db VoiceInfo.voice_data → SILK 文件（语音转文字不在�
 - 使用 token 并保持 `127.0.0.1`；
 - 不要在主力账号上高频、批量发送；
 - 不要提交 `_shots/`、DB key、图片 seed 或聊天记录；
+- `WLC_DB_PLAIN` 默认 `/tmp/wxdb_plain` 是解密后的明文 SQLite；本仓库把缓存文件和 inbox 文件权限收紧到 `0600`、目录 `0700`，但仍建议指向 tmpfs/受控目录，避免共享路径，并自行清理；
+- 入站 inbox 默认 7 天/200 个自动清理；DB 解密缓存不自动删除；
 - 客户端自动化可能违反平台条款，存在封号风险。

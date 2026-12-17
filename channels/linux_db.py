@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Linux 微信解密库读取（WSL 侧，4.1.13.29 已验证）。"""
 from __future__ import annotations
-import base64, glob, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, time
+import base64, glob, hashlib, json, logging, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -18,6 +18,33 @@ INBOX_MANIFEST = SHOTS / "file_inbox.json"
 MAX_INBOX = 20 * 1024 * 1024
 #: 微信图片 key：seed 在 kvcomm 文件名里；key = md5(seed+wxid)[:16]，xor=seed&0xff。
 IMAGE_KEY_CACHE = os.environ.get("WLC_IMAGE_KEY_CACHE", "/tmp/wechat_image_key.json")
+KVCOMM_DIR = os.environ.get("WLC_KVCOMM_DIR", "/root/.xwechat/net/kvcomm")
+
+
+#: Python 3.14 标准库有 compression.zstd；3.11–3.13 退回 zstandard。
+_ZSTD = None
+_ZSTD_ERROR = ""
+_ZSTD_WARNED = False
+try:
+    from compression import zstd as _zstd_stdlib
+    _ZSTD = _zstd_stdlib
+except ImportError:
+    try:
+        import zstandard as _zstandard
+        _ZSTD = _zstandard.ZstdDecompressor()
+    except ImportError as exc:
+        _ZSTD_ERROR = ("zstd support requires Python 3.14+ or the zstandard package "
+                       "(pip install zstandard): %s" % exc)
+
+
+def _zstd_decompress(data: bytes) -> bytes:
+    global _ZSTD_WARNED
+    if _ZSTD is None:
+        if not _ZSTD_WARNED:
+            _ZSTD_WARNED = True
+            logging.getLogger("wechat-linux-channel").error(_ZSTD_ERROR)
+        raise RuntimeError(_ZSTD_ERROR)
+    return _ZSTD.decompress(data)
 _V2_MAGIC = bytes.fromhex("070856320807")
 _JPEG = bytes.fromhex("ffd8ff")
 _PNG = bytes.fromhex("89504e47")
@@ -36,6 +63,12 @@ def _decrypt(rel):
     src = os.path.join(DBROOT, rel)
     dst = os.path.join(OUT, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.makedirs(OUT, mode=0o700, exist_ok=True)
+        os.chmod(OUT, 0o700)
+    except OSError:
+        # silent-ok: 缓存目录权限收紧失败不影响读取；见 README 安全说明
+        pass
     st = os.stat(src)
     if os.path.exists(dst) and getattr(_decrypt, "_mtime", {}).get(rel) == (st.st_mtime, st.st_size):
         return dst
@@ -50,6 +83,11 @@ def _decrypt(rel):
                 f.write(HDR + d.update(p[SALT:PAGE-RES]) + d.finalize() + b"\x00"*RES)
             else:
                 f.write(d.update(p[:PAGE-RES]) + d.finalize() + b"\x00"*RES)
+    try:
+        os.chmod(dst, 0o600)
+    except OSError:
+        # silent-ok: 明文缓存权限收紧失败不影响读取；见 README 安全说明
+        pass
     _decrypt._mtime = getattr(_decrypt, "_mtime", {}); _decrypt._mtime[rel] = (st.st_mtime, st.st_size)
     return dst
 
@@ -100,11 +138,19 @@ def _register_file(fid: str, name: str, src: str, size: int,
         src_p = Path(src)
         if not src_p.is_file() or src_p.stat().st_size > MAX_INBOX:
             return None
-        INBOX.mkdir(parents=True, exist_ok=True)
+        INBOX.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(INBOX, 0o700)
+        except OSError:
+            pass
         suffix = src_p.suffix[:16]
         dst = INBOX / (re.sub(r"[^0-9A-Za-z_.-]", "_", fid) + suffix)
         if not dst.exists() or dst.stat().st_size != src_p.stat().st_size:
             shutil.copy2(src_p, dst)
+        try:
+            os.chmod(dst, 0o600)
+        except OSError:
+            pass
         entry = {"file_id": fid, "name": name, "path": _win_path(str(dst)),
                  "size": int(size or dst.stat().st_size),
                  "chat": chat, "at": float(at or time.time())}
@@ -135,6 +181,10 @@ def _register_file(fid: str, name: str, src: str, size: int,
         tmp = INBOX_MANIFEST.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, INBOX_MANIFEST)
+        try:
+            os.chmod(INBOX_MANIFEST, 0o600)
+        except OSError:
+            pass
         return entry
     except OSError:
         return None
@@ -296,7 +346,7 @@ def _image_key() -> tuple[bytes, int] | None:
             continue
     if not sample:
         return None
-    for kv in glob.glob("/root/.xwechat/net/kvcomm/key_*"):
+    for kv in glob.glob(os.path.join(KVCOMM_DIR, "key_*")):
         m = re.search(r"key_(\d+)_", os.path.basename(kv))
         if not m:
             continue
@@ -305,8 +355,12 @@ def _image_key() -> tuple[bytes, int] | None:
         if not _verify_image_key(aes, sample):
             continue
         try:
-            json.dump({"key": aes.decode(), "xor": seed & 0xFF, "seed": seed},
-                      open(IMAGE_KEY_CACHE, "w", encoding="utf-8"))
+            with open(IMAGE_KEY_CACHE, "w", encoding="utf-8") as _f:
+                json.dump({"key": aes.decode(), "xor": seed & 0xFF, "seed": seed}, _f)
+            try:
+                os.chmod(IMAGE_KEY_CACHE, 0o600)
+            except OSError:
+                pass
         except OSError:
             # silent-ok: 缓存写不了只影响下次重算，不影响本轮解密
             pass
@@ -332,8 +386,7 @@ def _image_xml_info(content) -> dict | None:
         b = bytes(raw)
         if b[:4] == bytes.fromhex("28b52ffd"):
             try:
-                from compression import zstd
-                b = zstd.decompress(b)
+                b = _zstd_decompress(b)
             except Exception:               # noqa: BLE001
                 # silent-ok: 解不开就按无图片元数据处理
                 return None
@@ -417,7 +470,7 @@ def _sticker_seed():
             return int(raw["seed"])
     except Exception:  # noqa: BLE001
         pass
-    for kv in glob.glob("/root/.xwechat/net/kvcomm/key_*"):
+    for kv in glob.glob(os.path.join(KVCOMM_DIR, "key_*")):
         m = re.search(r"key_(\d+)_", os.path.basename(kv))
         if m:
             return int(m.group(1))
@@ -440,8 +493,7 @@ def _sticker_xml(content) -> str:
         b = bytes(raw)
         if b[:4] == bytes.fromhex("28b52ffd"):
             try:
-                from compression import zstd
-                b = zstd.decompress(b)
+                b = _zstd_decompress(b)
             except Exception:  # noqa: BLE001
                 return ""
         raw = b.decode("utf-8", errors="replace")
@@ -592,8 +644,7 @@ def _native_media(local_type, content) -> dict | None:
         b = bytes(raw)
         if b[:4] == bytes.fromhex("28b52ffd"):
             try:
-                from compression import zstd
-                b = zstd.decompress(b)
+                b = _zstd_decompress(b)
             except Exception:           # noqa: BLE001
                 # silent-ok: 解不开就当无媒体元数据，消息仍按空文本处理
                 return None
@@ -624,8 +675,7 @@ def _appmsg_file(content) -> dict | None:
         b = bytes(raw)
         if b[:4] == bytes.fromhex("28b52ffd"):
             try:
-                from compression import zstd
-                b = zstd.decompress(b)
+                b = _zstd_decompress(b)
             except Exception:           # noqa: BLE001
                 # silent-ok: 解不开就当非文件，下一行文本逻辑会丢掉
                 return None
@@ -782,8 +832,7 @@ def _message_text(local_type, content) -> str:
         b = bytes(raw)
         if b[:4] == b"\x28\xb5\x2f\xfd":
             try:
-                from compression import zstd
-                b = zstd.decompress(b)
+                b = _zstd_decompress(b)
             except Exception:           # noqa: BLE001
                 # silent-ok: 解不开就按原字节尝试；解码失败下面会返回空，不拖读路径
                 pass

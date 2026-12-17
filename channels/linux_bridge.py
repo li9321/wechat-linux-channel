@@ -4,7 +4,7 @@
 不碰 Windows 前台。HTTP:
   GET /send?to=<chat>&text=...
   GET /messages
-窗口按 916x666 @ (261,117) 校正；如果窗口挪动，先重启桥。
+窗口会在操作前自动归一化到 916x666 @ (261,117)；录音/附件按钮坐标按窗口比例计算。
 """
 from __future__ import annotations
 
